@@ -95,6 +95,30 @@ func (e *Engine) ScanOnce(ctx context.Context) (*ScanStats, error) {
 	return stats, nil
 }
 
+// ScanWatch scans a single watch by ID (even if paused) and prunes active listings matching its exclude keywords.
+func (e *Engine) ScanWatch(ctx context.Context, watchID string) (*ScanStats, error) {
+	stats := &ScanStats{}
+	var target *config.WatchProfile
+	for _, w := range e.allWatches(ctx) {
+		if w.ID == watchID {
+			cp := w
+			target = &cp
+			break
+		}
+	}
+	if target == nil {
+		return stats, fmt.Errorf("watch %q not found", watchID)
+	}
+	if pruned, err := e.store.DismissExcludedActive(ctx, target.ID, target.ExcludeKeywords); err == nil && pruned > 0 {
+		e.logger.Info("pruned newly excluded listings", "watch", target.ID, "pruned", pruned)
+	}
+	if err := e.scanWatch(ctx, *target, stats); err != nil {
+		return stats, err
+	}
+	stats.WatchesProcessed = 1
+	return stats, nil
+}
+
 func (e *Engine) scanWatch(ctx context.Context, w config.WatchProfile, stats *ScanStats) error {
 	trend, err := e.store.GetTrendStats(ctx, w.ID, e.cfg.Poll.TrendWindowDays)
 	if err != nil {

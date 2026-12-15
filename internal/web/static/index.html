@@ -271,7 +271,7 @@
       document.getElementById('mkt').textContent = data.marketplace || 'EBAY_GB';
       const scanBtn = document.getElementById('scanBtn');
       scanBtn.disabled = !!data.scanning;
-      scanBtn.textContent = data.scanning ? 'Scanning…' : 'Scan Now';
+      scanBtn.textContent = data.scanning ? 'Scanning…' : (selectedWatch === 'all' ? 'Scan All' : 'Scan Watch');
       renderChips();
       renderTrend();
     }
@@ -421,6 +421,10 @@
 
     function selectWatch(id) {
       selectedWatch = id;
+      const scanBtn = document.getElementById('scanBtn');
+      if (scanBtn && !scanBtn.disabled) {
+        scanBtn.textContent = selectedWatch === 'all' ? 'Scan All' : 'Scan Watch';
+      }
       renderChips();
       renderTrend();
       loadContent();
@@ -693,9 +697,11 @@
     async function triggerScan() {
       const btn = document.getElementById('scanBtn');
       btn.disabled = true; btn.textContent = 'Scanning…';
-      await fetch('/api/scan', {method: 'POST'});
-      showToast('Scan started — refreshing in 15s');
-      setTimeout(() => { loadOverview(); loadContent(); }, 15000);
+      const target = selectedWatch === 'all' ? '' : selectedWatch;
+      await fetch('/api/scan' + (target ? '?watch=' + encodeURIComponent(target) : ''), {method: 'POST'});
+      const delay = target ? 6000 : 15000;
+      showToast(target ? 'Scanning selected watch…' : 'Scanning all active watches…');
+      setTimeout(() => { loadOverview(); loadContent(); }, delay);
     }
 
     loadOverview().then(loadContent);

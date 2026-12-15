@@ -202,10 +202,10 @@ func main() {
 	if addr == "" {
 		addr = ":8080"
 	}
-	scanTriggerCh := make(chan struct{}, 1)
-	webSrv := web.NewServer(cfg, st, func() {
+	scanTriggerCh := make(chan string, 1)
+	webSrv := web.NewServer(cfg, st, func(watchID string) {
 		select {
-		case scanTriggerCh <- struct{}{}:
+		case scanTriggerCh <- watchID:
 		default:
 		}
 	}, logger)
@@ -227,14 +227,23 @@ func main() {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	runCycle := func() {
+	runCycle := func(watchID string) {
 		webSrv.SetScanning(true)
 		defer webSrv.SetScanning(false)
-		stats, err := eng.ScanOnce(ctx)
+		var (
+			stats *engine.ScanStats
+			err   error
+		)
+		if watchID != "" {
+			stats, err = eng.ScanWatch(ctx, watchID)
+		} else {
+			stats, err = eng.ScanOnce(ctx)
+		}
 		if err != nil && ctx.Err() == nil {
-			logger.Error("scan cycle failed", "err", err)
+			logger.Error("scan cycle failed", "watch", watchID, "err", err)
 		} else if stats != nil {
 			logger.Info("scan cycle complete",
+				"watch", watchID,
 				"seen", stats.ListingsSeen,
 				"new", stats.NewListings,
 				"ai_validated", stats.AIValidated,
@@ -244,17 +253,17 @@ func main() {
 		}
 	}
 
-	runCycle()
+	runCycle("")
 	for {
 		select {
 		case <-ctx.Done():
 			logger.Info("shutting down cleanly")
 			return
 		case <-ticker.C:
-			runCycle()
-		case <-scanTriggerCh:
-			logger.Info("manual scan triggered from web UI")
-			runCycle()
+			runCycle("")
+		case watchID := <-scanTriggerCh:
+			logger.Info("manual scan triggered from web UI", "watch", watchID)
+			runCycle(watchID)
 		}
 	}
 }

@@ -624,6 +624,42 @@ func (s *Store) DismissListing(ctx context.Context, itemID string) error {
 	return err
 }
 
+// DismissExcludedActive hides active listings for a watch whose titles match any exclude keyword.
+func (s *Store) DismissExcludedActive(ctx context.Context, watchID string, excludeKeywords []string) (int, error) {
+	if len(excludeKeywords) == 0 {
+		return 0, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT item_id, title FROM listings WHERE watch_id = ? AND status = ? AND dismissed = 0`, watchID, StatusActive)
+	if err != nil {
+		return 0, err
+	}
+	type pair struct{ id, title string }
+	var toDismiss []string
+	for rows.Next() {
+		var p pair
+		if err := rows.Scan(&p.id, &p.title); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		lower := strings.ToLower(p.title)
+		for _, kw := range excludeKeywords {
+			k := strings.ToLower(strings.TrimSpace(kw))
+			if k != "" && strings.Contains(lower, k) {
+				toDismiss = append(toDismiss, p.id)
+				break
+			}
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	for _, id := range toDismiss {
+		_, _ = s.db.ExecContext(ctx, `UPDATE listings SET dismissed = 1 WHERE item_id = ?`, id)
+	}
+	return len(toDismiss), nil
+}
+
 // ListActiveListings returns active, non-dismissed listings ordered cheapest total_price first.
 // verdictFilter: "", "all", "clean", "caution", "reject", "validated" (clean+caution).
 func (s *Store) ListActiveListings(ctx context.Context, watchID, verdictFilter string, limit int) ([]*Listing, error) {

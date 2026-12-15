@@ -45,7 +45,7 @@ func TestWebAPIAndStaticUI(t *testing.T) {
 		},
 	}
 
-	srv := NewServer(cfg, st, func() {}, nil)
+	srv := NewServer(cfg, st, func(string) {}, nil)
 	h := srv.Handler()
 
 	// 1. Static HTML UI serves on /

@@ -21,8 +21,8 @@ import (
 //go:embed static/*
 var staticFS embed.FS
 
-// ScanTrigger triggers an asynchronous scan cycle.
-type ScanTrigger func()
+// ScanTrigger triggers an asynchronous scan cycle. If watchID is non-empty (and not "all"), only that watch is scanned.
+type ScanTrigger func(watchID string)
 
 // ItemValidator runs on-demand AI validation for a single tracked listing.
 type ItemValidator func(ctx context.Context, itemID string) (*ai.ValidationResult, error)
@@ -518,7 +518,7 @@ func (s *Server) handleValidateListing(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"validation": res})
 }
 
-func (s *Server) handleTriggerScan(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 	if s.trigger == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "scan trigger unavailable"})
 		return
@@ -527,8 +527,12 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusAccepted, map[string]any{"status": "already_running"})
 		return
 	}
-	go s.trigger()
-	writeJSON(w, http.StatusAccepted, map[string]any{"status": "started"})
+	watchID := strings.TrimSpace(r.URL.Query().Get("watch"))
+	if watchID == "all" {
+		watchID = ""
+	}
+	go s.trigger(watchID)
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "started", "watch": watchID})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
