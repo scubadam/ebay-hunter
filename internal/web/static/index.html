@@ -117,13 +117,16 @@
     .btn-ai { background: #312e81; color: #e0e7ff; }
     .btn-dismiss { flex: 0 0 auto; background: var(--card); color: var(--muted); padding: 9px 12px; }
     .btn-danger { background: rgba(239,68,68,0.18); color: #fca5a5; }
+    body.modal-open { overflow: hidden; }
     .modal-bg {
       position: fixed; inset: 0; background: rgba(0,0,0,0.72); z-index: 60;
       display: none; align-items: flex-end; justify-content: center;
+      overscroll-behavior: contain;
     }
     .modal-bg.open { display: flex; }
     .modal {
       width: 100%; max-width: 600px; max-height: 90vh; overflow-y: auto;
+      overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
       background: var(--surface); border-top: 1px solid var(--border);
       border-radius: 18px 18px 0 0; padding: 16px;
     }
@@ -508,10 +511,12 @@
       btn.disabled = false;
       btn.textContent = '✨ Generate & Check UK Prices';
       document.getElementById('aiGenModal').classList.add('open');
+      document.body.classList.add('modal-open');
     }
 
     function closeAIGenModal() {
       document.getElementById('aiGenModal').classList.remove('open');
+      document.body.classList.remove('modal-open');
     }
 
     async function runAIGenerate() {
@@ -591,10 +596,12 @@
         prev.innerHTML = '';
       }
       document.getElementById('watchModal').classList.add('open');
+      document.body.classList.add('modal-open');
     }
 
     function closeWatchModal() {
       document.getElementById('watchModal').classList.remove('open');
+      document.body.classList.remove('modal-open');
     }
 
     async function saveWatch() {
@@ -679,10 +686,12 @@
       document.getElementById('asQStart').value = s.quiet_start || '22:30';
       document.getElementById('asQEnd').value = s.quiet_end || '07:30';
       document.getElementById('alertsModal').classList.add('open');
+      document.body.classList.add('modal-open');
     }
 
     function closeAlertsModal() {
       document.getElementById('alertsModal').classList.remove('open');
+      document.body.classList.remove('modal-open');
     }
 
     async function saveAlertSettings() {
