@@ -316,7 +316,8 @@
         const data = await res.json();
         const list = data.watches || [];
         window._fullWatches = list;
-        let html = `<div class="actions" style="margin-bottom:12px;"><button class="btn btn-ai" onclick="openAIGenModal()">✨ AI Generate Watch</button><button class="btn btn-ebay" onclick="openWatchModal(null)">+ Manual Watch</button></div>`;
+        let html = `<div class="actions" style="margin-bottom:8px;"><button class="btn btn-ai" onclick="openAIGenModal()">✨ AI Generate Watch</button><button class="btn btn-ebay" onclick="openWatchModal(null)">+ Manual</button></div>
+          <div class="actions" style="margin-bottom:12px;"><button class="btn btn-dismiss" style="flex:1;" onclick="exportWatches()">⬇ Export JSON</button><button class="btn btn-dismiss" style="flex:1;" onclick="document.getElementById('importWatchesFile').click()">⬆ Import JSON</button><input type="file" id="importWatchesFile" accept="application/json" style="display:none" onchange="importWatches(this)" /></div>`;
         if (!list.length) {
           html += '<div class="empty">No watches configured yet.</div>';
         } else {
@@ -333,7 +334,8 @@
               ${w.gotcha_prompt ? `<div class="ai-box" style="max-height:72px;overflow:hidden;">${esc(w.gotcha_prompt)}</div>` : ''}
               <div class="actions">
                 <button class="btn btn-gixen" onclick="openWatchModal('${esc(w.id)}')">✏️ Edit</button>
-                <button class="btn btn-ai" onclick="toggleWatch('${esc(w.id)}', ${!w.paused})">${w.paused ? '▶ Resume' : '⏸ Pause'}</button>
+                <button class="btn btn-ai" id="tune-${esc(w.id)}" onclick="tuneWatch('${esc(w.id)}')">🔧 AI Tune</button>
+                <button class="btn btn-dismiss" onclick="toggleWatch('${esc(w.id)}', ${!w.paused})">${w.paused ? '▶' : '⏸'}</button>
                 <button class="btn btn-danger" style="flex:0 0 auto;padding:9px 12px;" onclick="deleteWatch('${esc(w.id)}', '${esc(w.name)}')">🗑</button>
               </div>
             </div>`).join('');
@@ -573,6 +575,66 @@
       showToast(paused ? 'Watch paused' : 'Watch resumed');
       await loadOverview();
       await loadContent();
+    }
+
+    async function tuneWatch(id) {
+      const btn = document.getElementById('tune-' + id);
+      if (btn) { btn.disabled = true; btn.textContent = 'Tuning…'; }
+      try {
+        const res = await fetch('/api/watches/tune', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({id})
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Tune failed');
+        pendingSeedComps = [];
+        openWatchModalWithDraft(data.watch, null, [], '');
+        const prev = document.getElementById('genCompsPreview');
+        if (data.notes && data.notes.length) {
+          prev.style.display = 'block';
+          prev.innerHTML = `<div class="ai-box">
+            <div style="font-weight:700;color:var(--accent);margin-bottom:4px;">🔧 AI Tuning Notes (${data.sample_count} live listings reviewed)</div>
+            <ul style="margin:4px 0 0 16px;padding:0;font-size:12px;">${data.notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul>
+          </div>`;
+        }
+        showToast('AI tuned watch — review & tap Save!');
+      } catch (err) {
+        showToast('AI tune failed: ' + err.message);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '🔧 AI Tune'; }
+      }
+    }
+
+    function exportWatches() {
+      const blob = new Blob([JSON.stringify(window._fullWatches || [], null, 2)], {type: 'application/json'});
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'ebay-hunter-watches.json';
+      a.click();
+      showToast('Exported watches JSON');
+    }
+
+    async function importWatches(input) {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const res = await fetch('/api/watches/import', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: text
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Import failed');
+        showToast(`Imported ${data.imported} watches!`);
+        await loadOverview();
+        await loadContent();
+      } catch (err) {
+        showToast('Import failed: ' + err.message);
+      } finally {
+        input.value = '';
+      }
     }
 
     async function deleteWatch(id, name) {

@@ -73,6 +73,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/watches", s.handleListWatches)
 	mux.HandleFunc("POST /api/watches", s.handleUpsertWatch)
 	mux.HandleFunc("POST /api/watches/generate", s.handleGenerateWatch)
+	mux.HandleFunc("POST /api/watches/tune", s.handleTuneWatch)
+	mux.HandleFunc("POST /api/watches/import", s.handleImportWatches)
 	mux.HandleFunc("POST /api/watches/toggle", s.handleToggleWatch)
 	mux.HandleFunc("DELETE /api/watches", s.handleDeleteWatch)
 	mux.HandleFunc("GET /api/listings", s.handleListings)
@@ -232,6 +234,73 @@ func (s *Server) handleGenerateWatch(w http.ResponseWriter, r *http.Request) {
 		"comps":       soldComps,
 		"comps_error": compsErr,
 	})
+}
+
+func (s *Server) handleTuneWatch(w http.ResponseWriter, r *http.Request) {
+	if s.generator == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "AI watch tuner requires Gemini provider"})
+		return
+	}
+	var body struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil || strings.TrimSpace(body.ID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "watch id is required"})
+		return
+	}
+	var current *config.WatchProfile
+	for _, wp := range s.allWatches(r.Context()) {
+		if wp.ID == body.ID {
+			cp := wp
+			current = &cp
+			break
+		}
+	}
+	if current == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "watch not found"})
+		return
+	}
+	samples, err := s.store.ListListingsForTuning(r.Context(), current.ID, 50)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if len(samples) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no live listings seen for this watch yet — run a scan first"})
+		return
+	}
+	res, err := s.generator.TuneWatch(r.Context(), *current, samples)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"watch":        res.Watch,
+		"notes":        res.Notes,
+		"sample_count": len(samples),
+	})
+}
+
+func (s *Server) handleImportWatches(w http.ResponseWriter, r *http.Request) {
+	var list []config.WatchProfile
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&list); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected JSON array of watches"})
+		return
+	}
+	imported := 0
+	for _, wp := range list {
+		wp.ID = slugify(wp.ID)
+		if wp.ID == "" {
+			wp.ID = slugify(wp.Name)
+		}
+		if wp.ID == "" || strings.TrimSpace(wp.Query) == "" {
+			continue
+		}
+		if err := s.store.UpsertWatch(r.Context(), wp); err == nil {
+			imported++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"imported": imported})
 }
 
 func (s *Server) handleToggleWatch(w http.ResponseWriter, r *http.Request) {

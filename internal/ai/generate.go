@@ -11,11 +11,19 @@ import (
 	"time"
 
 	"github.com/scubadam/ebay-hunter/internal/config"
+	"github.com/scubadam/ebay-hunter/internal/store"
 )
 
-// WatchGenerator drafts a complete WatchProfile from a plain-English user description.
+// TuneResult holds an AI-refined watch configuration and bullet-point explanations.
+type TuneResult struct {
+	Watch *config.WatchProfile `json:"watch"`
+	Notes []string             `json:"notes"`
+}
+
+// WatchGenerator drafts or tunes a WatchProfile using AI.
 type WatchGenerator interface {
 	GenerateWatch(ctx context.Context, description, marketplaceID string) (*config.WatchProfile, error)
+	TuneWatch(ctx context.Context, current config.WatchProfile, samples []store.TuningSample) (*TuneResult, error)
 }
 
 // GenerateWatch uses Gemini to turn a plain-English wish into an optimized eBay watch profile.
@@ -130,4 +138,137 @@ Guidelines:
 		wp.MaxPhotos = 4
 	}
 	return &wp, nil
+}
+
+// TuneWatch reviews real live, rejected, and dismissed listings for a watch and proposes
+// tighter search terms, additional exclude_keywords, and sharper gotcha_prompt checks.
+func (g *GeminiValidator) TuneWatch(ctx context.Context, current config.WatchProfile, samples []store.TuningSample) (*TuneResult, error) {
+	var sb strings.Builder
+	for i, s := range samples {
+		status := s.AIVerdict
+		if status == "" {
+			status = "unreviewed"
+		}
+		if s.Dismissed {
+			status += ",USER_DISMISSED"
+		}
+		flags := ""
+		if len(s.AIRedFlags) > 0 {
+			flags = " | flags: " + strings.Join(s.AIRedFlags, "; ")
+		}
+		fmt.Fprintf(&sb, "%d. [%s] %.2f %s — %s%s\n", i+1, status, s.TotalPrice, s.Currency, s.Title, flags)
+	}
+
+	curJSON, _ := json.MarshalIndent(current, "", "  ")
+	prompt := fmt.Sprintf(`You are an expert eBay search & deal-filtering optimizer.
+Review this watch configuration and the real live eBay listings it actually returned (especially [reject], [caution], and USER_DISMISSED items):
+
+Current Watch Config:
+%s
+
+Real Listings Seen (%d samples):
+%s
+
+Analyze recurring noise, wrong item variants, sprues/bits/accessories, bundles, or recurring red flags in the listings above.
+Return ONLY valid JSON matching this schema:
+{
+  "query": "tighter or unchanged eBay search query",
+  "exclude_keywords": ["all existing useful excludes PLUS any new high-signal excludes spotted in the noise"],
+  "gotcha_prompt": "improved, sharper photo/description gotcha checklist",
+  "notes": [
+    "Short bullet 1 explaining a noise pattern spotted and what you changed",
+    "Short bullet 2 ..."
+  ]
+}
+
+Guidelines:
+- Preserve the user's intent; do NOT make the query so narrow that it misses legitimate bargains.
+- Keep existing good exclude_keywords and add specific words/phrases that appear repeatedly in rejected or dismissed listings.
+- Keep notes concise (2-4 bullet points max).
+`, string(curJSON), len(samples), sb.String())
+
+	payload := map[string]any{
+		"contents": []map[string]any{
+			{"parts": []map[string]any{{"text": prompt}}},
+		},
+		"generationConfig": map[string]any{
+			"temperature":      0.2,
+			"responseMimeType": "application/json",
+		},
+	}
+
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	hc := g.httpClient
+	if hc == nil {
+		hc = &http.Client{Timeout: 45 * time.Second}
+	}
+	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent?key=%s", g.baseURL, g.model, g.apiKey)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("gemini tune watch: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("gemini status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+
+	var parsed struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		return nil, fmt.Errorf("decode gemini tune response: %w", err)
+	}
+	if len(parsed.Candidates) == 0 || len(parsed.Candidates[0].Content.Parts) == 0 {
+		return nil, fmt.Errorf("gemini returned no tune candidates")
+	}
+
+	raw := strings.TrimSpace(parsed.Candidates[0].Content.Parts[0].Text)
+	raw = strings.TrimPrefix(raw, "```json")
+	raw = strings.TrimPrefix(raw, "```")
+	raw = strings.TrimSuffix(raw, "```")
+	raw = strings.TrimSpace(raw)
+	if start := strings.Index(raw, "{"); start >= 0 {
+		if end := strings.LastIndex(raw, "}"); end > start {
+			raw = raw[start : end+1]
+		}
+	}
+
+	var diff struct {
+		Query           string   `json:"query"`
+		ExcludeKeywords []string `json:"exclude_keywords"`
+		GotchaPrompt    string   `json:"gotcha_prompt"`
+		Notes           []string `json:"notes"`
+	}
+	if err := json.Unmarshal([]byte(raw), &diff); err != nil {
+		return nil, fmt.Errorf("parse tune json: %w", err)
+	}
+
+	tuned := current
+	if strings.TrimSpace(diff.Query) != "" {
+		tuned.Query = strings.TrimSpace(diff.Query)
+	}
+	if len(diff.ExcludeKeywords) > 0 {
+		tuned.ExcludeKeywords = diff.ExcludeKeywords
+	}
+	if strings.TrimSpace(diff.GotchaPrompt) != "" {
+		tuned.GotchaPrompt = strings.TrimSpace(diff.GotchaPrompt)
+	}
+	return &TuneResult{Watch: &tuned, Notes: diff.Notes}, nil
 }

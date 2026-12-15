@@ -678,6 +678,53 @@ func (s *Store) ListActiveListings(ctx context.Context, watchID, verdictFilter s
 	return out, rows.Err()
 }
 
+// TuningSample is a compact listing record fed to AI watch tuning.
+type TuningSample struct {
+	Title      string
+	TotalPrice float64
+	Currency   string
+	AIVerdict  string
+	AIRedFlags []string
+	Dismissed  bool
+}
+
+// ListListingsForTuning returns recent rejected, dismissed, caution, and active listings for a watch.
+func (s *Store) ListListingsForTuning(ctx context.Context, watchID string, limit int) ([]TuningSample, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT title, total_price, currency, ai_verdict, ai_red_flags, dismissed
+		FROM listings
+		WHERE watch_id = ?
+		ORDER BY
+			CASE WHEN ai_verdict = 'reject' THEN 0
+			     WHEN dismissed = 1 THEN 1
+			     WHEN ai_verdict = 'caution' THEN 2
+			     ELSE 3 END,
+			last_seen_at DESC
+		LIMIT ?
+	`, watchID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []TuningSample
+	for rows.Next() {
+		var ts TuningSample
+		var flagsJSON string
+		var dism int
+		if err := rows.Scan(&ts.Title, &ts.TotalPrice, &ts.Currency, &ts.AIVerdict, &flagsJSON, &dism); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(flagsJSON), &ts.AIRedFlags)
+		ts.Dismissed = dism != 0
+		out = append(out, ts)
+	}
+	return out, rows.Err()
+}
+
 // ListSoldComps returns recent sold comps for research, newest first.
 func (s *Store) ListSoldComps(ctx context.Context, watchID string, limit int) ([]SoldComp, error) {
 	if limit <= 0 || limit > 200 {
