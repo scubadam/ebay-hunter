@@ -1,0 +1,84 @@
+database:
+  path: "./ebay-hunter.db"
+
+ebay:
+  # Set via env vars EBAY_CLIENT_ID and EBAY_CLIENT_SECRET (recommended)
+  marketplace_id: "EBAY_GB" # EBAY_GB, EBAY_US, EBAY_DE, etc.
+  sandbox: false
+
+ai:
+  # Supported providers: "gemini", "ollama", or "none"
+  provider: "gemini"
+  # Set GEMINI_API_KEY env var for Gemini
+  gemini_model: "gemini-2.5-flash"
+  # For local VLM on beast: provider: "ollama"
+  ollama_url: "http://localhost:11434"
+  ollama_model: "qwen2.5vl:7b"
+  max_photos: 3
+  timeout_seconds: 60
+  temperature: 0.1
+
+notify:
+  # Configure one or more via env vars (DISCORD_WEBHOOK_URL, TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID, NTFY_URL + NTFY_TOPIC)
+  alert_on_caution: true
+
+poll:
+  interval_seconds: 600 # 10 minutes
+  trend_window_days: 90
+  min_comps_for_auto_trend: 5
+
+watches:
+  - id: "ddr4-32gb-3600-cl16"
+    name: "2x16GB DDR4 3600 CL16 RAM"
+    query: "DDR4 32GB 2x16GB 3600 CL16"
+    buying_options:
+      - "FIXED_PRICE"
+      - "BEST_OFFER"
+      - "AUCTION"
+    exclude_keywords:
+      - "ECC"
+      - "RDIMM"
+      - "SODIMM"
+      - "laptop"
+      - "faulty"
+      - "spares"
+      - "box only"
+    max_total_price: 75.00
+    target_deal_price: 55.00
+    deal_discount_pct: 15
+    ending_soon_minutes: 60
+    min_seller_feedback_pct: 98.0
+    max_photos: 3
+    gotcha_prompt: |
+      Check photos (especially the RAM sticker/label) and description carefully:
+      1. Must be a matched 2x16GB (32GB total) desktop UDIMM DDR4 kit, NOT 1x32GB, NOT 4x8GB, NOT laptop SODIMM, NOT server ECC/RDIMM.
+      2. Confirm speed is 3600MHz and timings are CL16 (e.g. 16-19-19-39 or 16-16-16-36). Reject if the sticker shows CL18 or 3200MHz.
+      3. Reject if untested, faulty, bent/damaged gold contacts, or missing one stick.
+
+  - id: "warhammer-primaris-redemptor"
+    name: "Warhammer 40k Redemptor Dreadnought"
+    query: "Warhammer 40k Redemptor Dreadnought"
+    buying_options:
+      - "FIXED_PRICE"
+      - "BEST_OFFER"
+      - "AUCTION"
+    exclude_keywords:
+      - "3d print"
+      - "proxy"
+      - "recast"
+      - "bits"
+      - "bitz"
+      - "spares"
+      - "empty box"
+      - "instructions only"
+    max_total_price: 45.00
+    target_deal_price: 34.00
+    deal_discount_pct: 15
+    ending_soon_minutes: 60
+    min_seller_feedback_pct: 98.0
+    max_photos: 4
+    gotcha_prompt: |
+      Check all photos and description carefully:
+      1. Must be a genuine Games Workshop plastic kit (prefer New in Box / New on Sprue, or cleanly assembled unpainted).
+      2. Reject if 3D printed resin, recast, proxy, empty box, transfer sheet only, or just spare weapon bits.
+      3. Flag caution if heavily painted, missing base, missing weapon options, or glued poorly/damaged.

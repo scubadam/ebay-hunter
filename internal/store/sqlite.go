@@ -1,0 +1,468 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// ListingStatus tracks the lifecycle of an eBay listing.
+const (
+	StatusActive       = "active"
+	StatusEndedSold    = "ended_sold"
+	StatusEndedUnsold  = "ended_unsold"
+	StatusEndedUnknown = "ended_unknown"
+)
+
+// Listing represents an eBay item tracked in SQLite.
+type Listing struct {
+	ItemID            string
+	WatchID           string
+	Title             string
+	URL               string
+	ImageURL          string
+	BuyingOptions     []string
+	Condition         string
+	SellerUsername    string
+	SellerFeedbackPct float64
+	CurrentPrice      float64
+	ShippingCost      float64
+	TotalPrice        float64
+	Currency          string
+	BidCount          int
+	EndTime           *time.Time
+	Status            string
+	AIVerdict         string
+	AIConfidence      int
+	AISummary         string
+	AIRedFlags        []string
+	AlertedAt         *time.Time
+	FirstSeenAt       time.Time
+	LastSeenAt        time.Time
+	EndedAt           *time.Time
+}
+
+// SoldComp represents a completed/sold price record used for trend analysis.
+type SoldComp struct {
+	ID         int64
+	WatchID    string
+	ItemID     string
+	Title      string
+	TotalPrice float64
+	Currency   string
+	Source     string // tracked_auction, tracked_bin_gone, manual_seed
+	SoldAt     time.Time
+}
+
+// TrendStats summarizes historical sold prices for a watch profile.
+type TrendStats struct {
+	WatchID     string
+	SampleCount int
+	Min         float64
+	P25         float64
+	Median      float64
+	P75         float64
+	Max         float64
+	Mean        float64
+	Currency    string
+}
+
+type Store struct {
+	db *sql.DB
+}
+
+func Open(path string) (*Store, error) {
+	dsn := path
+	if path != ":memory:" && !strings.Contains(path, "?") {
+		dsn = path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %q: %w", path, err)
+	}
+	db.SetMaxOpenConns(1)
+
+	s := &Store{db: db}
+	if err := s.migrate(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	schema := `
+CREATE TABLE IF NOT EXISTS listings (
+	item_id TEXT PRIMARY KEY,
+	watch_id TEXT NOT NULL,
+	title TEXT NOT NULL,
+	url TEXT NOT NULL,
+	image_url TEXT NOT NULL DEFAULT '',
+	buying_options TEXT NOT NULL DEFAULT '[]',
+	condition TEXT NOT NULL DEFAULT '',
+	seller_username TEXT NOT NULL DEFAULT '',
+	seller_feedback_pct REAL NOT NULL DEFAULT 0,
+	current_price REAL NOT NULL,
+	shipping_cost REAL NOT NULL DEFAULT 0,
+	total_price REAL NOT NULL,
+	currency TEXT NOT NULL DEFAULT 'GBP',
+	bid_count INTEGER NOT NULL DEFAULT 0,
+	end_time TEXT,
+	status TEXT NOT NULL DEFAULT 'active',
+	ai_verdict TEXT NOT NULL DEFAULT '',
+	ai_confidence INTEGER NOT NULL DEFAULT 0,
+	ai_summary TEXT NOT NULL DEFAULT '',
+	ai_red_flags TEXT NOT NULL DEFAULT '[]',
+	alerted_at TEXT,
+	first_seen_at TEXT NOT NULL,
+	last_seen_at TEXT NOT NULL,
+	ended_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_listings_watch_status ON listings(watch_id, status);
+CREATE INDEX IF NOT EXISTS idx_listings_end_time ON listings(status, end_time);
+
+CREATE TABLE IF NOT EXISTS price_snapshots (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	item_id TEXT NOT NULL,
+	watch_id TEXT NOT NULL,
+	current_price REAL NOT NULL,
+	shipping_cost REAL NOT NULL,
+	total_price REAL NOT NULL,
+	bid_count INTEGER NOT NULL DEFAULT 0,
+	captured_at TEXT NOT NULL,
+	FOREIGN KEY(item_id) REFERENCES listings(item_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_snapshots_item ON price_snapshots(item_id, captured_at);
+
+CREATE TABLE IF NOT EXISTS sold_comps (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	watch_id TEXT NOT NULL,
+	item_id TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL,
+	total_price REAL NOT NULL,
+	currency TEXT NOT NULL DEFAULT 'GBP',
+	source TEXT NOT NULL,
+	sold_at TEXT NOT NULL,
+	UNIQUE(watch_id, item_id, source)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sold_comps_watch_date ON sold_comps(watch_id, sold_at);
+`
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+		return fmt.Errorf("migrate schema: %w", err)
+	}
+	return nil
+}
+
+// UpsertListing inserts or updates an active listing and records a price snapshot if new or changed.
+func (s *Store) UpsertListing(ctx context.Context, l *Listing) (isNew bool, priceChanged bool, err error) {
+	now := time.Now().UTC()
+	if l.FirstSeenAt.IsZero() {
+		l.FirstSeenAt = now
+	}
+	l.LastSeenAt = now
+	if l.Status == "" {
+		l.Status = StatusActive
+	}
+
+	existing, err := s.GetListing(ctx, l.ItemID)
+	if err != nil && err != sql.ErrNoRows {
+		return false, false, err
+	}
+
+	buyingJSON, _ := json.Marshal(l.BuyingOptions)
+	redFlagsJSON, _ := json.Marshal(l.AIRedFlags)
+
+	var endStr sql.NullString
+	if l.EndTime != nil {
+		endStr = sql.NullString{String: l.EndTime.UTC().Format(time.RFC3339), Valid: true}
+	}
+
+	if existing == nil {
+		isNew = true
+		_, err = s.db.ExecContext(ctx, `
+			INSERT INTO listings (
+				item_id, watch_id, title, url, image_url, buying_options, condition,
+				seller_username, seller_feedback_pct, current_price, shipping_cost,
+				total_price, currency, bid_count, end_time, status,
+				ai_verdict, ai_confidence, ai_summary, ai_red_flags,
+				first_seen_at, last_seen_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			l.ItemID, l.WatchID, l.Title, l.URL, l.ImageURL, string(buyingJSON), l.Condition,
+			l.SellerUsername, l.SellerFeedbackPct, l.CurrentPrice, l.ShippingCost,
+			l.TotalPrice, l.Currency, l.BidCount, endStr, l.Status,
+			l.AIVerdict, l.AIConfidence, l.AISummary, string(redFlagsJSON),
+			l.FirstSeenAt.UTC().Format(time.RFC3339), l.LastSeenAt.UTC().Format(time.RFC3339),
+		)
+		if err != nil {
+			return false, false, fmt.Errorf("insert listing %s: %w", l.ItemID, err)
+		}
+	} else {
+		priceChanged = math.Abs(existing.TotalPrice-l.TotalPrice) > 0.009 || existing.BidCount != l.BidCount
+		_, err = s.db.ExecContext(ctx, `
+			UPDATE listings SET
+				title = ?, url = ?, image_url = ?, buying_options = ?, condition = ?,
+				seller_username = ?, seller_feedback_pct = ?, current_price = ?,
+				shipping_cost = ?, total_price = ?, currency = ?, bid_count = ?,
+				end_time = ?, status = ?, last_seen_at = ?
+			WHERE item_id = ?
+		`,
+			l.Title, l.URL, l.ImageURL, string(buyingJSON), l.Condition,
+			l.SellerUsername, l.SellerFeedbackPct, l.CurrentPrice,
+			l.ShippingCost, l.TotalPrice, l.Currency, l.BidCount,
+			endStr, l.Status, l.LastSeenAt.UTC().Format(time.RFC3339),
+			l.ItemID,
+		)
+		if err != nil {
+			return false, false, fmt.Errorf("update listing %s: %w", l.ItemID, err)
+		}
+		// Preserve AI & alert metadata in caller struct
+		l.AIVerdict = existing.AIVerdict
+		l.AIConfidence = existing.AIConfidence
+		l.AISummary = existing.AISummary
+		l.AIRedFlags = existing.AIRedFlags
+		l.AlertedAt = existing.AlertedAt
+		l.FirstSeenAt = existing.FirstSeenAt
+	}
+
+	if isNew || priceChanged {
+		_, err = s.db.ExecContext(ctx, `
+			INSERT INTO price_snapshots (item_id, watch_id, current_price, shipping_cost, total_price, bid_count, captured_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+		`, l.ItemID, l.WatchID, l.CurrentPrice, l.ShippingCost, l.TotalPrice, l.BidCount, now.Format(time.RFC3339))
+		if err != nil {
+			return isNew, priceChanged, fmt.Errorf("insert snapshot %s: %w", l.ItemID, err)
+		}
+	}
+	return isNew, priceChanged, nil
+}
+
+func (s *Store) GetListing(ctx context.Context, itemID string) (*Listing, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT item_id, watch_id, title, url, image_url, buying_options, condition,
+		       seller_username, seller_feedback_pct, current_price, shipping_cost,
+		       total_price, currency, bid_count, end_time, status,
+		       ai_verdict, ai_confidence, ai_summary, ai_red_flags,
+		       alerted_at, first_seen_at, last_seen_at, ended_at
+		FROM listings WHERE item_id = ?
+	`, itemID)
+	return scanListing(row)
+}
+
+func scanListing(scanner interface{ Scan(dest ...any) error }) (*Listing, error) {
+	var l Listing
+	var buyingJSON, redFlagsJSON string
+	var endStr, alertedStr, firstStr, lastStr, endedStr sql.NullString
+
+	err := scanner.Scan(
+		&l.ItemID, &l.WatchID, &l.Title, &l.URL, &l.ImageURL, &buyingJSON, &l.Condition,
+		&l.SellerUsername, &l.SellerFeedbackPct, &l.CurrentPrice, &l.ShippingCost,
+		&l.TotalPrice, &l.Currency, &l.BidCount, &endStr, &l.Status,
+		&l.AIVerdict, &l.AIConfidence, &l.AISummary, &redFlagsJSON,
+		&alertedStr, &firstStr, &lastStr, &endedStr,
+	)
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(buyingJSON), &l.BuyingOptions)
+	_ = json.Unmarshal([]byte(redFlagsJSON), &l.AIRedFlags)
+	l.EndTime = parseNullTime(endStr)
+	l.AlertedAt = parseNullTime(alertedStr)
+	if t := parseNullTime(firstStr); t != nil {
+		l.FirstSeenAt = *t
+	}
+	if t := parseNullTime(lastStr); t != nil {
+		l.LastSeenAt = *t
+	}
+	l.EndedAt = parseNullTime(endedStr)
+	return &l, nil
+}
+
+func parseNullTime(ns sql.NullString) *time.Time {
+	if !ns.Valid || ns.String == "" {
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339, ns.String)
+	if err != nil {
+		return nil
+	}
+	return &t
+}
+
+func (s *Store) SaveAIValidation(ctx context.Context, itemID, verdict string, confidence int, summary string, redFlags []string) error {
+	flagsJSON, _ := json.Marshal(redFlags)
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE listings SET ai_verdict = ?, ai_confidence = ?, ai_summary = ?, ai_red_flags = ?
+		WHERE item_id = ?
+	`, verdict, confidence, summary, string(flagsJSON), itemID)
+	return err
+}
+
+func (s *Store) MarkAlerted(ctx context.Context, itemID string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE listings SET alerted_at = ? WHERE item_id = ?`, at.UTC().Format(time.RFC3339), itemID)
+	return err
+}
+
+func (s *Store) MarkListingEnded(ctx context.Context, itemID, status string, finalPrice float64, endedAt time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE listings SET status = ?, total_price = ?, ended_at = ?
+		WHERE item_id = ?
+	`, status, finalPrice, endedAt.UTC().Format(time.RFC3339), itemID)
+	return err
+}
+
+// ListStaleOrExpiredActive returns active listings whose end_time has passed
+// OR which have not been seen since staleCutoff (useful for detecting sold BIN listings).
+func (s *Store) ListStaleOrExpiredActive(ctx context.Context, now time.Time, staleCutoff time.Time, limit int) ([]*Listing, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT item_id, watch_id, title, url, image_url, buying_options, condition,
+		       seller_username, seller_feedback_pct, current_price, shipping_cost,
+		       total_price, currency, bid_count, end_time, status,
+		       ai_verdict, ai_confidence, ai_summary, ai_red_flags,
+		       alerted_at, first_seen_at, last_seen_at, ended_at
+		FROM listings
+		WHERE status = ?
+		  AND ((end_time IS NOT NULL AND end_time <= ?) OR last_seen_at <= ?)
+		ORDER BY last_seen_at ASC
+		LIMIT ?
+	`, StatusActive, now.UTC().Format(time.RFC3339), staleCutoff.UTC().Format(time.RFC3339), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*Listing
+	for rows.Next() {
+		l, err := scanListing(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) InsertSoldComp(ctx context.Context, c SoldComp) error {
+	if c.SoldAt.IsZero() {
+		c.SoldAt = time.Now().UTC()
+	}
+	if c.Currency == "" {
+		c.Currency = "GBP"
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO sold_comps (watch_id, item_id, title, total_price, currency, source, sold_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, c.WatchID, c.ItemID, c.Title, c.TotalPrice, c.Currency, c.Source, c.SoldAt.UTC().Format(time.RFC3339))
+	return err
+}
+
+func (s *Store) ClearSoldComps(ctx context.Context, watchID string) error {
+	if watchID == "" {
+		_, err := s.db.ExecContext(ctx, `DELETE FROM sold_comps`)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sold_comps WHERE watch_id = ?`, watchID)
+	return err
+}
+
+// GetTrendStats computes rolling sold price statistics for a watch profile over the last windowDays.
+func (s *Store) GetTrendStats(ctx context.Context, watchID string, windowDays int) (*TrendStats, error) {
+	if windowDays <= 0 {
+		windowDays = 90
+	}
+	since := time.Now().UTC().AddDate(0, 0, -windowDays).Format(time.RFC3339)
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT total_price, currency FROM sold_comps
+		WHERE watch_id = ? AND sold_at >= ?
+		ORDER BY total_price ASC
+	`, watchID, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var prices []float64
+	currency := "GBP"
+	for rows.Next() {
+		var p float64
+		var cur string
+		if err := rows.Scan(&p, &cur); err != nil {
+			return nil, err
+		}
+		prices = append(prices, p)
+		if cur != "" {
+			currency = cur
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	stats := &TrendStats{
+		WatchID:     watchID,
+		SampleCount: len(prices),
+		Currency:    currency,
+	}
+	if len(prices) == 0 {
+		return stats, nil
+	}
+
+	sort.Float64s(prices)
+	var sum float64
+	for _, p := range prices {
+		sum += p
+	}
+	stats.Min = prices[0]
+	stats.Max = prices[len(prices)-1]
+	stats.Mean = round2(sum / float64(len(prices)))
+	stats.P25 = round2(percentile(prices, 25))
+	stats.Median = round2(percentile(prices, 50))
+	stats.P75 = round2(percentile(prices, 75))
+	return stats, nil
+}
+
+func (s *Store) CountActiveListings(ctx context.Context, watchID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM listings WHERE watch_id = ? AND status = ?`, watchID, StatusActive).Scan(&n)
+	return n, err
+}
+
+func percentile(sorted []float64, p float64) float64 {
+	n := len(sorted)
+	if n == 0 {
+		return 0
+	}
+	if n == 1 {
+		return sorted[0]
+	}
+	rank := (p / 100.0) * float64(n-1)
+	lo := int(math.Floor(rank))
+	hi := int(math.Ceil(rank))
+	if lo == hi {
+		return sorted[lo]
+	}
+	frac := rank - float64(lo)
+	return sorted[lo] + frac*(sorted[hi]-sorted[lo])
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
+}
