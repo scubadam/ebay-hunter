@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -87,6 +88,12 @@ func (e *Engine) scanWatch(ctx context.Context, w config.WatchProfile, stats *Sc
 		sorts = append(sorts, "endingSoonest")
 	}
 
+	type dealCandidate struct {
+		listing *store.Listing
+		reason  string
+	}
+	var candidates []dealCandidate
+
 	seenThisRun := make(map[string]bool)
 	for _, sortMode := range sorts {
 		resp, err := e.ebay.Search(ctx, ebay.SearchParams{
@@ -152,75 +159,94 @@ func (e *Engine) scanWatch(ctx context.Context, w config.WatchProfile, stats *Sc
 				stats.NewListings++
 			}
 
-			// Evaluate whether this listing is a deal candidate worth AI validation & alerting.
+			// Collect unalerted deal candidates so we can rank cheapest-first.
 			isDeal, reason := EvaluateDeal(w, listing, trend, e.cfg.Poll.MinCompsForAuto, time.Now().UTC())
-			if !isDeal || listing.AlertedAt != nil {
-				continue
+			if isDeal && listing.AlertedAt == nil {
+				candidates = append(candidates, dealCandidate{listing: listing, reason: reason})
 			}
-
-			var valRes *ai.ValidationResult
-			if listing.AIVerdict == "" {
-				valRes, err = e.validateListing(ctx, w, listing)
-				if err != nil {
-					e.logger.Warn("ai validation failed", "item_id", listing.ItemID, "err", err)
-					continue
-				}
-				stats.AIValidated++
-				listing.AIVerdict = valRes.Verdict
-				listing.AIConfidence = valRes.Confidence
-				listing.AISummary = valRes.Summary
-				listing.AIRedFlags = valRes.RedFlags
-			} else {
-				valRes = &ai.ValidationResult{
-					Verdict:    listing.AIVerdict,
-					Confidence: listing.AIConfidence,
-					Summary:    listing.AISummary,
-					RedFlags:   listing.AIRedFlags,
-				}
-			}
-
-			if !shouldAlert(valRes.Verdict, e.cfg.Notify.AlertOnCaution) {
-				e.logger.Info("skipping alert due to AI verdict",
-					"watch", w.ID, "item_id", listing.ItemID, "verdict", valRes.Verdict, "flags", valRes.RedFlags)
-				// Mark alerted so we don't re-evaluate rejected items every scan unless price drops dramatically
-				_ = e.store.MarkAlerted(ctx, listing.ItemID, time.Now().UTC())
-				continue
-			}
-
-			var maxBid float64
-			if isAuction(listing.BuyingOptions) {
-				target := w.TargetDealPrice
-				if trend != nil && trend.SampleCount >= e.cfg.Poll.MinCompsForAuto && trend.Median > 0 {
-					trendTarget := trend.Median * (1.0 - w.DealDiscountPct/100.0)
-					if target <= 0 || trendTarget < target {
-						target = trendTarget
-					}
-				}
-				if target > listing.ShippingCost {
-					maxBid = target - listing.ShippingCost
-				}
-			}
-
-			alert := notify.DealAlert{
-				WatchName:       w.Name,
-				Reason:          reason,
-				SuggestedMaxBid: maxBid,
-				Listing:         listing,
-				Trend:           trend,
-				Validation:      valRes,
-			}
-			if e.notifier != nil {
-				if err := e.notifier.Send(ctx, alert); err != nil {
-					e.logger.Error("send alert failed", "item_id", listing.ItemID, "err", err)
-					continue
-				}
-			}
-			_ = e.store.MarkAlerted(ctx, listing.ItemID, time.Now().UTC())
-			stats.AlertsSent++
-			e.logger.Info("deal alert sent",
-				"watch", w.ID, "item_id", listing.ItemID, "total", listing.TotalPrice,
-				"verdict", valRes.Verdict, "reason", reason)
 		}
+	}
+
+	// Rank candidates cheapest total delivered price first.
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].listing.TotalPrice < candidates[j].listing.TotalPrice
+	})
+
+	maxAlerts := e.cfg.Notify.MaxAlertsPerWatch
+	if maxAlerts <= 0 {
+		maxAlerts = 2
+	}
+	alertsThisWatch := 0
+
+	for _, cand := range candidates {
+		if alertsThisWatch >= maxAlerts {
+			break
+		}
+		listing := cand.listing
+		reason := cand.reason
+
+		var valRes *ai.ValidationResult
+		if listing.AIVerdict == "" {
+			valRes, err = e.validateListing(ctx, w, listing)
+			if err != nil {
+				e.logger.Warn("ai validation failed", "item_id", listing.ItemID, "err", err)
+				continue
+			}
+			stats.AIValidated++
+			listing.AIVerdict = valRes.Verdict
+			listing.AIConfidence = valRes.Confidence
+			listing.AISummary = valRes.Summary
+			listing.AIRedFlags = valRes.RedFlags
+		} else {
+			valRes = &ai.ValidationResult{
+				Verdict:    listing.AIVerdict,
+				Confidence: listing.AIConfidence,
+				Summary:    listing.AISummary,
+				RedFlags:   listing.AIRedFlags,
+			}
+		}
+
+		if !shouldAlert(valRes.Verdict, e.cfg.Notify.AlertOnCaution) {
+			e.logger.Info("skipping alert due to AI verdict",
+				"watch", w.ID, "item_id", listing.ItemID, "verdict", valRes.Verdict, "flags", valRes.RedFlags)
+			_ = e.store.MarkAlerted(ctx, listing.ItemID, time.Now().UTC())
+			continue
+		}
+
+		var maxBid float64
+		if isAuction(listing.BuyingOptions) {
+			target := w.TargetDealPrice
+			if trend != nil && trend.SampleCount >= e.cfg.Poll.MinCompsForAuto && trend.Median > 0 {
+				trendTarget := trend.Median * (1.0 - w.DealDiscountPct/100.0)
+				if target <= 0 || trendTarget < target {
+					target = trendTarget
+				}
+			}
+			if target > listing.ShippingCost {
+				maxBid = target - listing.ShippingCost
+			}
+		}
+
+		alert := notify.DealAlert{
+			WatchName:       w.Name,
+			Reason:          reason,
+			SuggestedMaxBid: maxBid,
+			Listing:         listing,
+			Trend:           trend,
+			Validation:      valRes,
+		}
+		if e.notifier != nil {
+			if err := e.notifier.Send(ctx, alert); err != nil {
+				e.logger.Error("send alert failed", "item_id", listing.ItemID, "err", err)
+				continue
+			}
+		}
+		_ = e.store.MarkAlerted(ctx, listing.ItemID, time.Now().UTC())
+		alertsThisWatch++
+		stats.AlertsSent++
+		e.logger.Info("deal alert sent",
+			"watch", w.ID, "item_id", listing.ItemID, "total", listing.TotalPrice,
+			"verdict", valRes.Verdict, "reason", reason)
 	}
 	return nil
 }
@@ -396,14 +422,14 @@ func EvaluateDeal(w config.WatchProfile, l *store.Listing, trend *store.TrendSta
 		}
 	}
 
-	// 4. Best Offer listings within 15% of target/median are worth flagging so you can make an offer!
+	// 4. Best Offer listings at or below target/median (skip overpriced BIN+BO).
 	if hasBuyingOption(l.BuyingOptions, "BEST_OFFER") {
 		ref := w.TargetDealPrice
 		if trend != nil && trend.SampleCount >= minComps && trend.Median > 0 {
-			ref = trend.Median
+			ref = trend.Median * (1.0 - w.DealDiscountPct/100.0)
 		}
-		if ref > 0 && l.TotalPrice <= ref*1.10 {
-			return true, fmt.Sprintf("Best Offer open near target/median (%.2f %s)", ref, l.Currency)
+		if ref > 0 && l.TotalPrice <= ref {
+			return true, fmt.Sprintf("Best Offer open at/below target (%.2f %s)", ref, l.Currency)
 		}
 	}
 

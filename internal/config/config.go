@@ -50,6 +50,7 @@ type NotifyConfig struct {
 	NtfyTopic         string `yaml:"ntfy_topic"`
 	NtfyToken         string `yaml:"ntfy_token"`
 	AlertOnCaution    bool   `yaml:"alert_on_caution"`
+	MaxAlertsPerWatch int    `yaml:"max_alerts_per_watch"` // Cap alerts per watch per scan (cheapest first; default 2)
 }
 
 type PollConfig struct {
@@ -103,7 +104,8 @@ func Load(path string) (*Config, error) {
 			Temperature: 0.1,
 		},
 		Notify: NotifyConfig{
-			AlertOnCaution: true,
+			AlertOnCaution:    false,
+			MaxAlertsPerWatch: 2,
 		},
 		Poll: PollConfig{
 			IntervalSeconds: 600,
