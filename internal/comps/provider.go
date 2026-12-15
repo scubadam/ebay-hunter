@@ -3,6 +3,7 @@ package comps
 import (
 	"context"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/scubadam/ebay-hunter/internal/store"
@@ -51,6 +52,52 @@ func SuggestPrices(tr *store.TrendStats, discountPct float64) *PriceSuggestion {
 		TargetDealPrice: math.Round(target*2) / 2, // round to nearest 0.50
 		MaxTotalPrice:   math.Ceil(maxCap),        // round up to whole currency unit
 	}
+}
+
+// ComputeTrendStats computes Min/P25/Median/P75/Max directly from an in-memory slice of SoldComps.
+func ComputeTrendStats(watchID string, items []store.SoldComp) *store.TrendStats {
+	stats := &store.TrendStats{WatchID: watchID, SampleCount: len(items), Currency: "GBP"}
+	if len(items) == 0 {
+		return stats
+	}
+	prices := make([]float64, 0, len(items))
+	var sum float64
+	for _, it := range items {
+		if it.TotalPrice <= 0 {
+			continue
+		}
+		prices = append(prices, it.TotalPrice)
+		sum += it.TotalPrice
+		if it.Currency != "" {
+			stats.Currency = it.Currency
+		}
+	}
+	stats.SampleCount = len(prices)
+	if len(prices) == 0 {
+		return stats
+	}
+	sort.Float64s(prices)
+	pct := func(p float64) float64 {
+		n := len(prices)
+		if n == 1 {
+			return prices[0]
+		}
+		rank := (p / 100.0) * float64(n-1)
+		lo := int(math.Floor(rank))
+		hi := int(math.Ceil(rank))
+		if lo == hi {
+			return prices[lo]
+		}
+		return prices[lo] + (rank-float64(lo))*(prices[hi]-prices[lo])
+	}
+	round2 := func(v float64) float64 { return math.Round(v*100) / 100 }
+	stats.Min = round2(prices[0])
+	stats.Max = round2(prices[len(prices)-1])
+	stats.Mean = round2(sum / float64(len(prices)))
+	stats.P25 = round2(pct(25))
+	stats.Median = round2(pct(50))
+	stats.P75 = round2(pct(75))
+	return stats
 }
 
 func isExcluded(title string, keywords []string) bool {

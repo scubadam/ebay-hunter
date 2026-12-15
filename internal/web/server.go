@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/scubadam/ebay-hunter/internal/ai"
+	"github.com/scubadam/ebay-hunter/internal/comps"
 	"github.com/scubadam/ebay-hunter/internal/config"
 	"github.com/scubadam/ebay-hunter/internal/notify"
 	"github.com/scubadam/ebay-hunter/internal/store"
@@ -27,12 +28,14 @@ type ScanTrigger func()
 type ItemValidator func(ctx context.Context, itemID string) (*ai.ValidationResult, error)
 
 type Server struct {
-	cfg       *config.Config
-	store     *store.Store
-	trigger   ScanTrigger
-	validator ItemValidator
-	logger    *slog.Logger
-	scanning  atomic.Bool
+	cfg           *config.Config
+	store         *store.Store
+	trigger       ScanTrigger
+	validator     ItemValidator
+	generator     ai.WatchGenerator
+	compsProvider comps.Provider
+	logger        *slog.Logger
+	scanning      atomic.Bool
 }
 
 func NewServer(cfg *config.Config, st *store.Store, trigger ScanTrigger, logger *slog.Logger) *Server {
@@ -51,6 +54,14 @@ func (s *Server) SetValidator(v ItemValidator) {
 	s.validator = v
 }
 
+func (s *Server) SetGenerator(g ai.WatchGenerator) {
+	s.generator = g
+}
+
+func (s *Server) SetCompsProvider(p comps.Provider) {
+	s.compsProvider = p
+}
+
 func (s *Server) SetScanning(v bool) {
 	s.scanning.Store(v)
 }
@@ -61,6 +72,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/watches", s.handleListWatches)
 	mux.HandleFunc("POST /api/watches", s.handleUpsertWatch)
+	mux.HandleFunc("POST /api/watches/generate", s.handleGenerateWatch)
 	mux.HandleFunc("POST /api/watches/toggle", s.handleToggleWatch)
 	mux.HandleFunc("DELETE /api/watches", s.handleDeleteWatch)
 	mux.HandleFunc("GET /api/listings", s.handleListings)
@@ -131,11 +143,15 @@ func (s *Server) handleListWatches(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpsertWatch(w http.ResponseWriter, r *http.Request) {
-	var wp config.WatchProfile
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&wp); err != nil {
+	var req struct {
+		config.WatchProfile
+		SeedComps []store.SoldComp `json:"seed_comps,omitempty"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid watch JSON"})
 		return
 	}
+	wp := req.WatchProfile
 	wp.ID = slugify(wp.ID)
 	if wp.ID == "" {
 		wp.ID = slugify(wp.Name)
@@ -151,7 +167,71 @@ func (s *Server) handleUpsertWatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"watch": wp})
+	imported := 0
+	for _, c := range req.SeedComps {
+		c.WatchID = wp.ID
+		if c.TotalPrice > 0 {
+			if err := s.store.InsertSoldComp(r.Context(), c); err == nil {
+				imported++
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"watch": wp, "comps_imported": imported})
+}
+
+func (s *Server) handleGenerateWatch(w http.ResponseWriter, r *http.Request) {
+	if s.generator == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "AI watch generator requires Gemini provider"})
+		return
+	}
+	var body struct {
+		Description string `json:"description"`
+		FetchComps  *bool  `json:"fetch_comps"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil || strings.TrimSpace(body.Description) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "description is required"})
+		return
+	}
+
+	wp, err := s.generator.GenerateWatch(r.Context(), body.Description, s.cfg.Ebay.MarketplaceID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	wp.ID = slugify(wp.Name)
+
+	wantComps := body.FetchComps == nil || *body.FetchComps
+	var soldComps []store.SoldComp
+	var trend *store.TrendStats
+	var compsErr string
+
+	if wantComps && s.compsProvider != nil {
+		fetched, err := s.compsProvider.FetchSold(r.Context(), comps.FetchRequest{
+			WatchID:         wp.ID,
+			Query:           wp.Query,
+			MarketplaceID:   s.cfg.Ebay.MarketplaceID,
+			MaxItems:        35,
+			ExcludeKeywords: wp.ExcludeKeywords,
+		})
+		if err != nil {
+			compsErr = err.Error()
+			s.logger.Warn("comps lookup during AI watch generation failed", "query", wp.Query, "err", err)
+		} else if len(fetched) > 0 {
+			soldComps = fetched
+			trend = comps.ComputeTrendStats(wp.ID, fetched)
+			if sug := comps.SuggestPrices(trend, wp.DealDiscountPct); sug != nil {
+				wp.TargetDealPrice = sug.TargetDealPrice
+				wp.MaxTotalPrice = sug.MaxTotalPrice
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"watch":       wp,
+		"trend":       trend,
+		"comps":       soldComps,
+		"comps_error": compsErr,
+	})
 }
 
 func (s *Server) handleToggleWatch(w http.ResponseWriter, r *http.Request) {

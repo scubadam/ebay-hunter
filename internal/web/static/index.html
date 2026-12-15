@@ -205,8 +205,25 @@
       </div>
       <div class="field"><label>Exclude Keywords (comma separated)</label><input id="wExcl" placeholder="3d print, proxy, recast, bits, empty box" /></div>
       <div class="field"><label>AI Gotcha Checklist (photos & description)</label><textarea id="wGotcha" rows="4" placeholder="What should Gemini check in the photos and description?"></textarea></div>
+      <div id="genCompsPreview" style="display:none;margin-bottom:10px;"></div>
       <div class="actions" style="margin-top:12px;">
         <button class="btn btn-ebay" onclick="saveWatch()">Save Watch</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-bg" id="aiGenModal" onclick="if(event.target===this)closeAIGenModal()">
+    <div class="modal">
+      <h3><span>✨ AI Generate Watch</span><button class="btn-dismiss" style="border:none;border-radius:8px;cursor:pointer;" onclick="closeAIGenModal()">✕</button></h3>
+      <div class="field">
+        <label>Describe what you want to hunt on eBay UK</label>
+        <textarea id="aiDesc" rows="5" placeholder="Describe the exact item, specs, condition you accept, and any gotchas to avoid...&#10;&#10;e.g. Warhammer 40k Tau Broadside Battlesuit with rail rifle. Built or painted is fine, reject 3D prints, recasts, or bits only."></textarea>
+      </div>
+      <div class="checks" style="margin-bottom:10px;">
+        <label><input type="checkbox" id="aiFetchComps" checked /> Pull UK sold history from CompSniper to auto-set Target &amp; Max £</label>
+      </div>
+      <div class="actions">
+        <button class="btn btn-ai" id="aiGenBtn" onclick="runAIGenerate()">✨ Generate &amp; Check UK Prices</button>
       </div>
     </div>
   </div>
@@ -299,7 +316,7 @@
         const data = await res.json();
         const list = data.watches || [];
         window._fullWatches = list;
-        let html = `<div style="margin-bottom:12px;"><button class="btn btn-ebay" style="width:100%;" onclick="openWatchModal(null)">+ New Watch</button></div>`;
+        let html = `<div class="actions" style="margin-bottom:12px;"><button class="btn btn-ai" onclick="openAIGenModal()">✨ AI Generate Watch</button><button class="btn btn-ebay" onclick="openWatchModal(null)">+ Manual Watch</button></div>`;
         if (!list.length) {
           html += '<div class="empty">No watches configured yet.</div>';
         } else {
@@ -416,12 +433,59 @@
       loadContent();
     }
 
+    let pendingSeedComps = [];
+
+    function openAIGenModal() {
+      document.getElementById('aiDesc').value = '';
+      const btn = document.getElementById('aiGenBtn');
+      btn.disabled = false;
+      btn.textContent = '✨ Generate & Check UK Prices';
+      document.getElementById('aiGenModal').classList.add('open');
+    }
+
+    function closeAIGenModal() {
+      document.getElementById('aiGenModal').classList.remove('open');
+    }
+
+    async function runAIGenerate() {
+      const desc = document.getElementById('aiDesc').value.trim();
+      if (!desc) { showToast('Describe what you want first'); return; }
+      const btn = document.getElementById('aiGenBtn');
+      btn.disabled = true;
+      btn.textContent = 'Generating & checking UK sold comps…';
+      try {
+        const res = await fetch('/api/watches/generate', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            description: desc,
+            fetch_comps: document.getElementById('aiFetchComps').checked
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Generation failed');
+        closeAIGenModal();
+        pendingSeedComps = data.comps || [];
+        openWatchModalWithDraft(data.watch, data.trend, data.comps || [], data.comps_error);
+        showToast(data.trend && data.trend.SampleCount ? `Draft ready · ${data.trend.SampleCount} UK comps found!` : 'AI draft ready — review & save');
+      } catch (err) {
+        showToast('AI generate failed: ' + err.message);
+        btn.disabled = false;
+        btn.textContent = '✨ Generate & Check UK Prices';
+      }
+    }
+
     function openWatchModal(id) {
+      pendingSeedComps = [];
       const w = id ? (window._fullWatches || []).find(x => x.id === id) : null;
-      document.getElementById('modalTitle').textContent = w ? 'Edit Watch' : 'New Watch';
-      document.getElementById('wId').value = w ? w.id : '';
-      document.getElementById('wName').value = w ? w.name : '';
-      document.getElementById('wQuery').value = w ? w.query : '';
+      openWatchModalWithDraft(w, null, [], '');
+    }
+
+    function openWatchModalWithDraft(w, trend, sampleComps, compsErr) {
+      document.getElementById('modalTitle').textContent = (w && w.id && (window._fullWatches||[]).some(x => x.id === w.id)) ? 'Edit Watch' : 'New Watch';
+      document.getElementById('wId').value = w ? (w.id || '') : '';
+      document.getElementById('wName').value = w ? (w.name || '') : '';
+      document.getElementById('wQuery').value = w ? (w.query || '') : '';
       document.getElementById('wTarget').value = w ? (w.target_deal_price || '') : '';
       document.getElementById('wMax').value = w ? (w.max_total_price || '') : '';
       document.getElementById('wDisc').value = w ? (w.deal_discount_pct || 15) : 15;
@@ -432,6 +496,28 @@
       document.getElementById('optAUC').checked = opts.includes('AUCTION');
       document.getElementById('wExcl').value = w ? (w.exclude_keywords || []).join(', ') : '';
       document.getElementById('wGotcha').value = w ? (w.gotcha_prompt || '') : '';
+
+      const prev = document.getElementById('genCompsPreview');
+      if (trend && trend.SampleCount > 0) {
+        const cur = trend.Currency || 'GBP';
+        const examples = (sampleComps || []).slice(0, 5).map(c =>
+          `<div style="display:flex;justify-content:space-between;gap:8px;padding:3px 0;border-top:1px solid var(--border);font-size:11px;">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(c.Title)}</span>
+            <strong style="color:var(--green);flex-shrink:0;">${fmtCur(c.TotalPrice, c.Currency)}</strong>
+          </div>`).join('');
+        prev.style.display = 'block';
+        prev.innerHTML = `<div class="ai-box">
+          <div style="font-weight:700;color:var(--accent);margin-bottom:4px;">📊 ${trend.SampleCount} UK Sold Comps (Min ${fmtCur(trend.Min, cur)} · P25 ${fmtCur(trend.P25, cur)} · Median ${fmtCur(trend.Median, cur)} · P75 ${fmtCur(trend.P75, cur)})</div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Saving will import these comps into Sold History. Sample matches:</div>
+          ${examples}
+        </div>`;
+      } else if (compsErr) {
+        prev.style.display = 'block';
+        prev.innerHTML = `<div class="ai-box" style="color:var(--amber);">CompSniper lookup note: ${esc(compsErr)}</div>`;
+      } else {
+        prev.style.display = 'none';
+        prev.innerHTML = '';
+      }
       document.getElementById('watchModal').classList.add('open');
     }
 
@@ -457,7 +543,8 @@
         buying_options: opts,
         exclude_keywords: excl,
         gotcha_prompt: document.getElementById('wGotcha').value.trim(),
-        paused: existing ? !!existing.paused : false
+        paused: existing ? !!existing.paused : false,
+        seed_comps: pendingSeedComps
       };
       if (!payload.name || !payload.query) {
         showToast('Name and search query are required');
@@ -470,8 +557,9 @@
       });
       const data = await res.json();
       if (!res.ok) { showToast('Save failed: ' + (data.error || 'error')); return; }
+      pendingSeedComps = [];
       closeWatchModal();
-      showToast('Watch saved!');
+      showToast(data.comps_imported ? `Watch saved + ${data.comps_imported} UK comps imported!` : 'Watch saved!');
       await loadOverview();
       await loadContent();
     }

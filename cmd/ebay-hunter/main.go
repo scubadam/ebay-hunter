@@ -210,6 +210,12 @@ func main() {
 		}
 	}, logger)
 	webSrv.SetValidator(eng.ValidateItem)
+	if gen, ok := validator.(ai.WatchGenerator); ok {
+		webSrv.SetGenerator(gen)
+	}
+	if csKey := os.Getenv("COMPSNIPER_API_KEY"); csKey != "" {
+		webSrv.SetCompsProvider(comps.NewCompSniperProvider(csKey, nil))
+	}
 	go func() {
 		if err := webSrv.ListenAndServe(ctx, addr); err != nil && ctx.Err() == nil {
 			logger.Error("web server stopped", "err", err)
