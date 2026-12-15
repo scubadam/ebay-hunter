@@ -27,7 +27,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: "1.27"
 
       - name: Run unit & fake-service integration tests (with -race)
         run: go test -race -v ./...
