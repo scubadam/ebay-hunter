@@ -74,15 +74,31 @@ func (e *Engine) allWatches(ctx context.Context) []config.WatchProfile {
 	return e.cfg.Watches
 }
 
-// ScanOnce runs one full cycle: search all active watches, validate & alert deals, reconcile ended items.
+// ScanOnce runs one full cycle: scans all active watches that are due according to their
+// per-watch poll_interval_minutes (or forceAll=false on scheduled ticks), then reconciles ended items.
 func (e *Engine) ScanOnce(ctx context.Context) (*ScanStats, error) {
+	return e.scanActive(ctx, true)
+}
+
+// ScanDue scans only active watches whose per-watch poll_interval_minutes has elapsed since last_scanned_at.
+func (e *Engine) ScanDue(ctx context.Context) (*ScanStats, error) {
+	return e.scanActive(ctx, false)
+}
+
+func (e *Engine) scanActive(ctx context.Context, forceAll bool) (*ScanStats, error) {
 	stats := &ScanStats{}
+	now := time.Now().UTC()
 	for _, w := range e.activeWatches(ctx) {
 		if ctx.Err() != nil {
 			return stats, ctx.Err()
 		}
+		if !forceAll && !isWatchDue(w, e.cfg.Poll.Interval(), now) {
+			continue
+		}
 		if err := e.scanWatch(ctx, w, stats); err != nil {
 			e.logger.Error("watch scan failed", "watch", w.ID, "err", err)
+		} else {
+			_ = e.store.MarkWatchScanned(ctx, w.ID, now)
 		}
 		stats.WatchesProcessed++
 	}
@@ -93,6 +109,22 @@ func (e *Engine) ScanOnce(ctx context.Context) (*ScanStats, error) {
 	}
 	stats.CompsRecorded = recorded
 	return stats, nil
+}
+
+func isWatchDue(w config.WatchProfile, defaultInterval time.Duration, now time.Time) bool {
+	if w.LastScannedAt == "" {
+		return true
+	}
+	last, err := time.Parse(time.RFC3339, w.LastScannedAt)
+	if err != nil {
+		return true
+	}
+	iv := defaultInterval
+	if w.PollIntervalMinutes > 0 {
+		iv = time.Duration(w.PollIntervalMinutes) * time.Minute
+	}
+	// Allow 30s jitter tolerance so a 10m ticker fires a 10m watch cleanly every tick.
+	return now.Sub(last) >= iv-30*time.Second
 }
 
 // ScanWatch scans a single watch by ID (even if paused) and prunes active listings matching its exclude keywords.
@@ -115,6 +147,7 @@ func (e *Engine) ScanWatch(ctx context.Context, watchID string) (*ScanStats, err
 	if err := e.scanWatch(ctx, *target, stats); err != nil {
 		return stats, err
 	}
+	_ = e.store.MarkWatchScanned(ctx, target.ID, time.Now().UTC())
 	stats.WatchesProcessed = 1
 	return stats, nil
 }

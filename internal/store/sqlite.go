@@ -183,6 +183,8 @@ CREATE TABLE IF NOT EXISTS watches (
 	alerts_enabled INTEGER NOT NULL DEFAULT 1,
 	alert_on_bin INTEGER NOT NULL DEFAULT 1,
 	alert_on_ending_soon INTEGER NOT NULL DEFAULT 1,
+	poll_interval_minutes INTEGER NOT NULL DEFAULT 0,
+	last_scanned_at TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -200,6 +202,8 @@ CREATE TABLE IF NOT EXISTS settings (
 	_, _ = s.db.ExecContext(ctx, `ALTER TABLE watches ADD COLUMN alerts_enabled INTEGER NOT NULL DEFAULT 1`)
 	_, _ = s.db.ExecContext(ctx, `ALTER TABLE watches ADD COLUMN alert_on_bin INTEGER NOT NULL DEFAULT 1`)
 	_, _ = s.db.ExecContext(ctx, `ALTER TABLE watches ADD COLUMN alert_on_ending_soon INTEGER NOT NULL DEFAULT 1`)
+	_, _ = s.db.ExecContext(ctx, `ALTER TABLE watches ADD COLUMN poll_interval_minutes INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.ExecContext(ctx, `ALTER TABLE watches ADD COLUMN last_scanned_at TEXT NOT NULL DEFAULT ''`)
 	return nil
 }
 
@@ -474,9 +478,9 @@ func (s *Store) UpsertWatch(ctx context.Context, w config.WatchProfile) error {
 			id, name, query, category_ids, buying_options, conditions, exclude_keywords,
 			max_total_price, target_deal_price, deal_discount_pct, ending_soon_minutes,
 			min_seller_feedback_pct, max_photos, gotcha_prompt, result_limit, paused,
-			alerts_enabled, alert_on_bin, alert_on_ending_soon,
+			alerts_enabled, alert_on_bin, alert_on_ending_soon, poll_interval_minutes,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			query = excluded.query,
@@ -496,14 +500,20 @@ func (s *Store) UpsertWatch(ctx context.Context, w config.WatchProfile) error {
 			alerts_enabled = excluded.alerts_enabled,
 			alert_on_bin = excluded.alert_on_bin,
 			alert_on_ending_soon = excluded.alert_on_ending_soon,
+			poll_interval_minutes = excluded.poll_interval_minutes,
 			updated_at = excluded.updated_at
 	`,
 		w.ID, w.Name, w.Query, string(catJSON), string(buyJSON), string(condJSON), string(exclJSON),
 		w.MaxTotalPrice, w.TargetDealPrice, w.DealDiscountPct, w.EndingSoonMinutes,
 		w.MinSellerFeedbackPct, w.MaxPhotos, w.GotchaPrompt, w.Limit, pausedInt,
-		alertsInt, binInt, endingInt,
+		alertsInt, binInt, endingInt, w.PollIntervalMinutes,
 		now, now,
 	)
+	return err
+}
+
+func (s *Store) MarkWatchScanned(ctx context.Context, id string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE watches SET last_scanned_at = ? WHERE id = ?`, at.UTC().Format(time.RFC3339), id)
 	return err
 }
 
@@ -612,7 +622,8 @@ func (s *Store) ListWatches(ctx context.Context, includePaused bool) ([]config.W
 	q := `SELECT id, name, query, category_ids, buying_options, conditions, exclude_keywords,
 	             max_total_price, target_deal_price, deal_discount_pct, ending_soon_minutes,
 	             min_seller_feedback_pct, max_photos, gotcha_prompt, result_limit, paused,
-	             alerts_enabled, alert_on_bin, alert_on_ending_soon
+	             alerts_enabled, alert_on_bin, alert_on_ending_soon,
+	             poll_interval_minutes, last_scanned_at
 	      FROM watches`
 	if !includePaused {
 		q += ` WHERE paused = 0`
@@ -634,7 +645,7 @@ func (s *Store) ListWatches(ctx context.Context, includePaused bool) ([]config.W
 			&w.ID, &w.Name, &w.Query, &catJSON, &buyJSON, &condJSON, &exclJSON,
 			&w.MaxTotalPrice, &w.TargetDealPrice, &w.DealDiscountPct, &w.EndingSoonMinutes,
 			&w.MinSellerFeedbackPct, &w.MaxPhotos, &w.GotchaPrompt, &w.Limit, &pausedInt,
-			&alertsInt, &binInt, &endingInt,
+			&alertsInt, &binInt, &endingInt, &w.PollIntervalMinutes, &w.LastScannedAt,
 		); err != nil {
 			return nil, err
 		}

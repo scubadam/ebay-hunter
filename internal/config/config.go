@@ -77,6 +77,8 @@ type WatchProfile struct {
 	GotchaPrompt         string   `yaml:"gotcha_prompt" json:"gotcha_prompt"`
 	Limit                int      `yaml:"limit" json:"limit"` // Results per search query (max 200)
 	Paused               bool     `yaml:"paused,omitempty" json:"paused"`
+	PollIntervalMinutes  int      `yaml:"poll_interval_minutes,omitempty" json:"poll_interval_minutes"` // 0 = use global poll interval
+	LastScannedAt        string   `yaml:"-" json:"last_scanned_at,omitempty"`
 	AlertsEnabled        *bool    `yaml:"alerts_enabled,omitempty" json:"alerts_enabled,omitempty"`
 	AlertOnBIN           *bool    `yaml:"alert_on_bin,omitempty" json:"alert_on_bin,omitempty"`
 	AlertOnEndingSoon    *bool    `yaml:"alert_on_ending_soon,omitempty" json:"alert_on_ending_soon,omitempty"`

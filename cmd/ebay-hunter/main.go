@@ -228,23 +228,27 @@ func main() {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	runCycle := func(watchID string) {
+	runCycle := func(watchID string, forceAll bool) {
 		webSrv.SetScanning(true)
 		defer webSrv.SetScanning(false)
 		var (
 			stats *engine.ScanStats
 			err   error
 		)
-		if watchID != "" {
+		switch {
+		case watchID != "":
 			stats, err = eng.ScanWatch(ctx, watchID)
-		} else {
+		case forceAll:
 			stats, err = eng.ScanOnce(ctx)
+		default:
+			stats, err = eng.ScanDue(ctx)
 		}
 		if err != nil && ctx.Err() == nil {
 			logger.Error("scan cycle failed", "watch", watchID, "err", err)
 		} else if stats != nil {
 			logger.Info("scan cycle complete",
 				"watch", watchID,
+				"watches_scanned", stats.WatchesProcessed,
 				"seen", stats.ListingsSeen,
 				"new", stats.NewListings,
 				"ai_validated", stats.AIValidated,
@@ -254,17 +258,17 @@ func main() {
 		}
 	}
 
-	runCycle("")
+	runCycle("", false)
 	for {
 		select {
 		case <-ctx.Done():
 			logger.Info("shutting down cleanly")
 			return
 		case <-ticker.C:
-			runCycle("")
+			runCycle("", false)
 		case watchID := <-scanTriggerCh:
 			logger.Info("manual scan triggered from web UI", "watch", watchID)
-			runCycle(watchID)
+			runCycle(watchID, true)
 		}
 	}
 }

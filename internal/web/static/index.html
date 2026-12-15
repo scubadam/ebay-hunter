@@ -214,7 +214,10 @@
           <label><input type="checkbox" id="wAlertEnd" checked /> Auction Ending Soon</label>
         </div>
       </div>
-      <div class="field"><label>Ending Soon Window (minutes before close)</label><input id="wEndMin" type="number" value="60" /></div>
+      <div class="field-row">
+        <div class="field"><label>Poll Every (mins, 0=default 10m)</label><input id="wPollMin" type="number" min="0" value="0" /></div>
+        <div class="field"><label>Ending Soon Window (mins)</label><input id="wEndMin" type="number" value="60" /></div>
+      </div>
       <div class="field"><label>Exclude Keywords (comma separated)</label><input id="wExcl" placeholder="3d print, proxy, recast, bits, empty box" /></div>
       <div class="field"><label>AI Gotcha Checklist (photos & description)</label><textarea id="wGotcha" rows="4" placeholder="What should Gemini check in the photos and description?"></textarea></div>
       <div id="genCompsPreview" style="display:none;margin-bottom:10px;"></div>
@@ -370,7 +373,7 @@
                 <div>
                   <div class="title" style="margin-bottom:2px;">${w.paused ? '⏸ ' : ''}${esc(w.name)}</div>
                   <div style="font-size:12px;color:var(--accent);margin-bottom:4px;">Query: "${esc(w.query)}"</div>
-                  <div style="font-size:12px;color:var(--muted);">Target £${Number(w.target_deal_price||0).toFixed(2)} · Max £${Number(w.max_total_price||0).toFixed(2)} · ${(w.buying_options||[]).join(', ')}</div>
+                  <div style="font-size:12px;color:var(--muted);">Target £${Number(w.target_deal_price||0).toFixed(2)} · Max £${Number(w.max_total_price||0).toFixed(2)} · Every ${w.poll_interval_minutes || 10}m · ${(w.buying_options||[]).join(', ')}</div>
                 </div>
                 <span class="tag ${w.paused ? 'caution' : 'clean'}">${w.paused ? 'Paused' : 'Active'}</span>
               </div>
@@ -548,6 +551,7 @@
       document.getElementById('wAlertsOn').checked = !w || w.alerts_enabled !== false;
       document.getElementById('wAlertBIN').checked = !w || w.alert_on_bin !== false;
       document.getElementById('wAlertEnd').checked = !w || w.alert_on_ending_soon !== false;
+      document.getElementById('wPollMin').value = w ? (w.poll_interval_minutes || 0) : 0;
       document.getElementById('wEndMin').value = w ? (w.ending_soon_minutes || 60) : 60;
       document.getElementById('wExcl').value = w ? (w.exclude_keywords || []).join(', ') : '';
       document.getElementById('wGotcha').value = w ? (w.gotcha_prompt || '') : '';
@@ -599,6 +603,7 @@
         alerts_enabled: document.getElementById('wAlertsOn').checked,
         alert_on_bin: document.getElementById('wAlertBIN').checked,
         alert_on_ending_soon: document.getElementById('wAlertEnd').checked,
+        poll_interval_minutes: parseInt(document.getElementById('wPollMin').value, 10) || 0,
         ending_soon_minutes: parseInt(document.getElementById('wEndMin').value, 10) || 60,
         exclude_keywords: excl,
         gotcha_prompt: document.getElementById('wGotcha').value.trim(),
