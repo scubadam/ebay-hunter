@@ -1,0 +1,278 @@
+package web
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/scubadam/ebay-hunter/internal/config"
+	"github.com/scubadam/ebay-hunter/internal/notify"
+	"github.com/scubadam/ebay-hunter/internal/store"
+)
+
+//go:embed static/*
+var staticFS embed.FS
+
+// ScanTrigger triggers an asynchronous scan cycle.
+type ScanTrigger func()
+
+type Server struct {
+	cfg      *config.Config
+	store    *store.Store
+	trigger  ScanTrigger
+	logger   *slog.Logger
+	scanning atomic.Bool
+}
+
+func NewServer(cfg *config.Config, st *store.Store, trigger ScanTrigger, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Server{
+		cfg:     cfg,
+		store:   st,
+		trigger: trigger,
+		logger:  logger,
+	}
+}
+
+func (s *Server) SetScanning(v bool) {
+	s.scanning.Store(v)
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /api/overview", s.handleOverview)
+	mux.HandleFunc("GET /api/listings", s.handleListings)
+	mux.HandleFunc("GET /api/comps", s.handleComps)
+	mux.HandleFunc("POST /api/listings/dismiss", s.handleDismiss)
+	mux.HandleFunc("POST /api/scan", s.handleTriggerScan)
+
+	sub, _ := fs.Sub(staticFS, "static")
+	fileServer := http.FileServer(http.FS(sub))
+	mux.Handle("/", fileServer)
+	return mux
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scanning": s.scanning.Load()})
+}
+
+type watchOverview struct {
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Query           string            `json:"query"`
+	TargetDealPrice float64           `json:"target_deal_price"`
+	MaxTotalPrice   float64           `json:"max_total_price"`
+	ActiveCount     int               `json:"active_count"`
+	CleanCount      int               `json:"clean_count"`
+	Trend           *store.TrendStats `json:"trend"`
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	out := make([]watchOverview, 0, len(s.cfg.Watches))
+	for _, wp := range s.cfg.Watches {
+		active, _ := s.store.CountActiveListings(ctx, wp.ID)
+		clean, _ := s.store.CountCleanListings(ctx, wp.ID)
+		trend, _ := s.store.GetTrendStats(ctx, wp.ID, s.cfg.Poll.TrendWindowDays)
+		out = append(out, watchOverview{
+			ID:              wp.ID,
+			Name:            wp.Name,
+			Query:           wp.Query,
+			TargetDealPrice: wp.TargetDealPrice,
+			MaxTotalPrice:   wp.MaxTotalPrice,
+			ActiveCount:     active,
+			CleanCount:      clean,
+			Trend:           trend,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"marketplace": s.cfg.Ebay.MarketplaceID,
+		"scanning":    s.scanning.Load(),
+		"watches":     out,
+	})
+}
+
+type listingDTO struct {
+	ItemID            string   `json:"item_id"`
+	LegacyItemID      string   `json:"legacy_item_id"`
+	WatchID           string   `json:"watch_id"`
+	WatchName         string   `json:"watch_name"`
+	Title             string   `json:"title"`
+	URL               string   `json:"url"`
+	ImageURL          string   `json:"image_url"`
+	BuyingOptions     []string `json:"buying_options"`
+	Condition         string   `json:"condition"`
+	SellerFeedbackPct float64  `json:"seller_feedback_pct"`
+	CurrentPrice      float64  `json:"current_price"`
+	ShippingCost      float64  `json:"shipping_cost"`
+	TotalPrice        float64  `json:"total_price"`
+	Currency          string   `json:"currency"`
+	BidCount          int      `json:"bid_count"`
+	EndTime           string   `json:"end_time,omitempty"`
+	AIVerdict         string   `json:"ai_verdict"`
+	AIConfidence      int      `json:"ai_confidence"`
+	AISummary         string   `json:"ai_summary"`
+	AIRedFlags        []string `json:"ai_red_flags"`
+	SuggestedMaxBid   float64  `json:"suggested_max_bid"`
+	MedianSold        float64  `json:"median_sold"`
+	PctVsMedian       *float64 `json:"pct_vs_median,omitempty"`
+	FirstSeenAt       string   `json:"first_seen_at"`
+}
+
+func (s *Server) handleListings(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	watchID := r.URL.Query().Get("watch")
+	verdict := r.URL.Query().Get("verdict")
+	if verdict == "" {
+		verdict = "clean"
+	}
+
+	listings, err := s.store.ListActiveListings(ctx, watchID, verdict, 150)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	watchMap := make(map[string]config.WatchProfile, len(s.cfg.Watches))
+	trendMap := make(map[string]*store.TrendStats, len(s.cfg.Watches))
+	for _, wp := range s.cfg.Watches {
+		watchMap[wp.ID] = wp
+		if tr, err := s.store.GetTrendStats(ctx, wp.ID, s.cfg.Poll.TrendWindowDays); err == nil {
+			trendMap[wp.ID] = tr
+		}
+	}
+
+	dtos := make([]listingDTO, 0, len(listings))
+	for _, l := range listings {
+		wp := watchMap[l.WatchID]
+		tr := trendMap[l.WatchID]
+
+		dto := listingDTO{
+			ItemID:            l.ItemID,
+			LegacyItemID:      notify.ExtractLegacyItemID(l.ItemID),
+			WatchID:           l.WatchID,
+			WatchName:         wp.Name,
+			Title:             l.Title,
+			URL:               l.URL,
+			ImageURL:          l.ImageURL,
+			BuyingOptions:     l.BuyingOptions,
+			Condition:         l.Condition,
+			SellerFeedbackPct: l.SellerFeedbackPct,
+			CurrentPrice:      l.CurrentPrice,
+			ShippingCost:      l.ShippingCost,
+			TotalPrice:        l.TotalPrice,
+			Currency:          l.Currency,
+			BidCount:          l.BidCount,
+			AIVerdict:         l.AIVerdict,
+			AIConfidence:      l.AIConfidence,
+			AISummary:         l.AISummary,
+			AIRedFlags:        l.AIRedFlags,
+			FirstSeenAt:       l.FirstSeenAt.Format(time.RFC3339),
+		}
+		if l.EndTime != nil {
+			dto.EndTime = l.EndTime.Format(time.RFC3339)
+		}
+		if tr != nil && tr.SampleCount > 0 && tr.Median > 0 {
+			dto.MedianSold = tr.Median
+			pct := ((l.TotalPrice - tr.Median) / tr.Median) * 100.0
+			dto.PctVsMedian = &pct
+		}
+		// Compute shipping-adjusted suggested max bid for auctions
+		for _, opt := range l.BuyingOptions {
+			if opt == "AUCTION" {
+				target := wp.TargetDealPrice
+				if tr != nil && tr.SampleCount >= s.cfg.Poll.MinCompsForAuto && tr.Median > 0 {
+					t2 := tr.Median * (1.0 - wp.DealDiscountPct/100.0)
+					if target <= 0 || t2 < target {
+						target = t2
+					}
+				}
+				if target > l.ShippingCost {
+					dto.SuggestedMaxBid = target - l.ShippingCost
+				}
+				break
+			}
+		}
+		dtos = append(dtos, dto)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"listings": dtos})
+}
+
+func (s *Server) handleComps(w http.ResponseWriter, r *http.Request) {
+	watchID := r.URL.Query().Get("watch")
+	items, err := s.store.ListSoldComps(r.Context(), watchID, 100)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"comps": items})
+}
+
+func (s *Server) handleDismiss(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ItemID string `json:"item_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.ItemID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "item_id is required"})
+		return
+	}
+	if err := s.store.DismissListing(r.Context(), body.ItemID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"dismissed": true})
+}
+
+func (s *Server) handleTriggerScan(w http.ResponseWriter, _ *http.Request) {
+	if s.trigger == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "scan trigger unavailable"})
+		return
+	}
+	if s.scanning.Load() {
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "already_running"})
+		return
+	}
+	go s.trigger()
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "started"})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// ListenAndServe runs the HTTP server until ctx is cancelled.
+func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		s.logger.Info("web UI listening", "addr", addr)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutCtx)
+	case err := <-errCh:
+		return err
+	}
+}

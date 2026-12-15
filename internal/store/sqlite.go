@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS listings (
 	ai_summary TEXT NOT NULL DEFAULT '',
 	ai_red_flags TEXT NOT NULL DEFAULT '[]',
 	alerted_at TEXT,
+	dismissed INTEGER NOT NULL DEFAULT 0,
 	first_seen_at TEXT NOT NULL,
 	last_seen_at TEXT NOT NULL,
 	ended_at TEXT
@@ -164,6 +165,8 @@ CREATE INDEX IF NOT EXISTS idx_sold_comps_watch_date ON sold_comps(watch_id, sol
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
 	}
+	// Idempotent column migration for existing DBs created before dismissed column existed.
+	_, _ = s.db.ExecContext(ctx, `ALTER TABLE listings ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0`)
 	return nil
 }
 
@@ -441,8 +444,111 @@ func (s *Store) GetTrendStats(ctx context.Context, watchID string, windowDays in
 
 func (s *Store) CountActiveListings(ctx context.Context, watchID string) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM listings WHERE watch_id = ? AND status = ?`, watchID, StatusActive).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM listings WHERE watch_id = ? AND status = ? AND dismissed = 0`, watchID, StatusActive).Scan(&n)
 	return n, err
+}
+
+func (s *Store) CountCleanListings(ctx context.Context, watchID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM listings WHERE watch_id = ? AND status = ? AND dismissed = 0 AND ai_verdict = 'clean'`, watchID, StatusActive).Scan(&n)
+	return n, err
+}
+
+func (s *Store) DismissListing(ctx context.Context, itemID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE listings SET dismissed = 1 WHERE item_id = ?`, itemID)
+	return err
+}
+
+// ListActiveListings returns active, non-dismissed listings ordered cheapest total_price first.
+// verdictFilter: "", "all", "clean", "caution", "reject", "validated" (clean+caution).
+func (s *Store) ListActiveListings(ctx context.Context, watchID, verdictFilter string, limit int) ([]*Listing, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	var where []string
+	var args []any
+	where = append(where, "status = ?", "dismissed = 0")
+	args = append(args, StatusActive)
+
+	if watchID != "" && watchID != "all" {
+		where = append(where, "watch_id = ?")
+		args = append(args, watchID)
+	}
+	switch strings.ToLower(strings.TrimSpace(verdictFilter)) {
+	case "clean":
+		where = append(where, "ai_verdict = 'clean'")
+	case "caution":
+		where = append(where, "ai_verdict = 'caution'")
+	case "reject":
+		where = append(where, "ai_verdict = 'reject'")
+	case "validated":
+		where = append(where, "ai_verdict IN ('clean', 'caution')")
+	}
+	args = append(args, limit)
+
+	q := `SELECT item_id, watch_id, title, url, image_url, buying_options, condition,
+		         seller_username, seller_feedback_pct, current_price, shipping_cost,
+		         total_price, currency, bid_count, end_time, status,
+		         ai_verdict, ai_confidence, ai_summary, ai_red_flags,
+		         alerted_at, first_seen_at, last_seen_at, ended_at
+		  FROM listings
+		  WHERE ` + strings.Join(where, " AND ") + `
+		  ORDER BY total_price ASC, last_seen_at DESC
+		  LIMIT ?`
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*Listing
+	for rows.Next() {
+		l, err := scanListing(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// ListSoldComps returns recent sold comps for research, newest first.
+func (s *Store) ListSoldComps(ctx context.Context, watchID string, limit int) ([]SoldComp, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var rows *sql.Rows
+	var err error
+	if watchID != "" && watchID != "all" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, watch_id, item_id, title, total_price, currency, source, sold_at
+			FROM sold_comps WHERE watch_id = ? ORDER BY sold_at DESC, id DESC LIMIT ?
+		`, watchID, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, watch_id, item_id, title, total_price, currency, source, sold_at
+			FROM sold_comps ORDER BY sold_at DESC, id DESC LIMIT ?
+		`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []SoldComp
+	for rows.Next() {
+		var c SoldComp
+		var soldStr string
+		if err := rows.Scan(&c.ID, &c.WatchID, &c.ItemID, &c.Title, &c.TotalPrice, &c.Currency, &c.Source, &soldStr); err != nil {
+			return nil, err
+		}
+		if t, err := time.Parse(time.RFC3339, soldStr); err == nil {
+			c.SoldAt = t
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 func percentile(sorted []float64, p float64) float64 {

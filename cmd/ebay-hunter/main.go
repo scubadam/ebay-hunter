@@ -20,6 +20,7 @@ import (
 	"github.com/scubadam/ebay-hunter/internal/engine"
 	"github.com/scubadam/ebay-hunter/internal/notify"
 	"github.com/scubadam/ebay-hunter/internal/store"
+	"github.com/scubadam/ebay-hunter/internal/web"
 )
 
 func main() {
@@ -33,6 +34,7 @@ func main() {
 	cfgPath := fs.String("config", "watches.yaml", "Path to YAML config file")
 	verbose := fs.Bool("v", false, "Verbose debug logging")
 	dryRun := fs.Bool("dry-run", false, "Log deal alerts without sending notifications")
+	listenAddr := fs.String("listen", os.Getenv("LISTEN_ADDR"), "HTTP listen address for mobile web UI in run mode (e.g. :8080)")
 
 	switch subcmd {
 	case "run", "scan", "trends", "test-notify":
@@ -190,10 +192,32 @@ func main() {
 		return
 	}
 
-	// Continuous daemon mode ("run")
+	// Continuous daemon mode ("run") with optional embedded mobile web UI
+	addr := *listenAddr
+	if addr == "" {
+		addr = ":8080"
+	}
+	scanTriggerCh := make(chan struct{}, 1)
+	webSrv := web.NewServer(cfg, st, func() {
+		select {
+		case scanTriggerCh <- struct{}{}:
+		default:
+		}
+	}, logger)
+	go func() {
+		if err := webSrv.ListenAndServe(ctx, addr); err != nil && ctx.Err() == nil {
+			logger.Error("web server stopped", "err", err)
+		}
+	}()
+
 	interval := cfg.Poll.Interval()
-	logger.Info("starting daemon loop", "interval", interval.String())
-	for {
+	logger.Info("starting daemon loop", "interval", interval.String(), "web", addr)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	runCycle := func() {
+		webSrv.SetScanning(true)
+		defer webSrv.SetScanning(false)
 		stats, err := eng.ScanOnce(ctx)
 		if err != nil && ctx.Err() == nil {
 			logger.Error("scan cycle failed", "err", err)
@@ -206,12 +230,19 @@ func main() {
 				"comps_recorded", stats.CompsRecorded,
 			)
 		}
+	}
 
+	runCycle()
+	for {
 		select {
 		case <-ctx.Done():
 			logger.Info("shutting down cleanly")
 			return
-		case <-time.After(interval):
+		case <-ticker.C:
+			runCycle()
+		case <-scanTriggerCh:
+			logger.Info("manual scan triggered from web UI")
+			runCycle()
 		}
 	}
 }
