@@ -592,18 +592,14 @@ func matchesWatchAlertRules(w config.WatchProfile, l *store.Listing, now time.Ti
 	if isBINOrBO && w.IsAlertOnBIN() {
 		return true
 	}
+	// Pure auctions only alert once they enter the ending-soon window (e.g. <= 10h)
+	// so 7-day auctions starting at £0.99 don't fire premature alerts.
 	if isAuction(l.BuyingOptions) && w.IsAlertOnEndingSoon() {
 		if l.EndTime == nil {
-			return true
+			return false
 		}
 		remaining := l.EndTime.Sub(now)
-		// Alert if auction is ending within ending_soon_minutes OR if BIN alerts are enabled and it's already a great price.
-		if remaining > 0 && remaining <= time.Duration(w.EndingSoonMinutes)*time.Minute {
-			return true
-		}
-		if w.IsAlertOnBIN() {
-			return true
-		}
+		return remaining > 0 && remaining <= time.Duration(w.EndingSoonMinutes)*time.Minute
 	}
 	return false
 }
