@@ -453,8 +453,8 @@ func (s *Store) UpsertWatch(ctx context.Context, w config.WatchProfile) error {
 	if w.DealDiscountPct <= 0 {
 		w.DealDiscountPct = 15
 	}
-	if w.EndingSoonMinutes <= 0 {
-		w.EndingSoonMinutes = 60
+	if w.EndingSoonMinutes < 0 {
+		w.EndingSoonMinutes = 0
 	}
 	if w.MaxPhotos <= 0 {
 		w.MaxPhotos = 3
@@ -539,12 +539,13 @@ func (s *Store) SetWatchAlertsEnabled(ctx context.Context, id string, enabled bo
 
 // AlertSettings stores global notification preferences persisted in SQLite.
 type AlertSettings struct {
-	Enabled           bool   `json:"enabled"`
-	AlertOnCaution    bool   `json:"alert_on_caution"`
-	MaxAlertsPerWatch int    `json:"max_alerts_per_watch"`
-	QuietHoursEnabled bool   `json:"quiet_hours_enabled"`
-	QuietStart        string `json:"quiet_start"` // HH:MM (local TZ, e.g. 22:30)
-	QuietEnd          string `json:"quiet_end"`   // HH:MM (local TZ, e.g. 07:30)
+	Enabled                bool    `json:"enabled"`
+	AlertOnCaution         bool    `json:"alert_on_caution"`
+	MaxAlertsPerWatch      int     `json:"max_alerts_per_watch"`
+	DefaultEndingSoonHours float64 `json:"default_ending_soon_hours"` // e.g. 10h to catch overnight auctions before bed
+	QuietHoursEnabled      bool    `json:"quiet_hours_enabled"`
+	QuietStart             string  `json:"quiet_start"` // HH:MM (local TZ, e.g. 22:30)
+	QuietEnd               string  `json:"quiet_end"`   // HH:MM (local TZ, e.g. 07:30)
 }
 
 func DefaultAlertSettings(cfg config.NotifyConfig) AlertSettings {
@@ -553,12 +554,13 @@ func DefaultAlertSettings(cfg config.NotifyConfig) AlertSettings {
 		maxA = 2
 	}
 	return AlertSettings{
-		Enabled:           true,
-		AlertOnCaution:    cfg.AlertOnCaution,
-		MaxAlertsPerWatch: maxA,
-		QuietHoursEnabled: false,
-		QuietStart:        "22:30",
-		QuietEnd:          "07:30",
+		Enabled:                true,
+		AlertOnCaution:         cfg.AlertOnCaution,
+		MaxAlertsPerWatch:      maxA,
+		DefaultEndingSoonHours: 10,
+		QuietHoursEnabled:      false,
+		QuietStart:             "22:30",
+		QuietEnd:               "07:30",
 	}
 }
 
@@ -575,6 +577,9 @@ func (s *Store) GetAlertSettings(ctx context.Context, fallback config.NotifyConf
 	}
 	if out.MaxAlertsPerWatch <= 0 {
 		out.MaxAlertsPerWatch = def.MaxAlertsPerWatch
+	}
+	if out.DefaultEndingSoonHours <= 0 {
+		out.DefaultEndingSoonHours = def.DefaultEndingSoonHours
 	}
 	if out.QuietStart == "" {
 		out.QuietStart = "22:30"

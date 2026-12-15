@@ -158,6 +158,11 @@ func (e *Engine) scanWatch(ctx context.Context, w config.WatchProfile, stats *Sc
 		return fmt.Errorf("get trend stats: %w", err)
 	}
 
+	alertSettings := e.store.GetAlertSettings(ctx, e.cfg.Notify)
+	if w.EndingSoonMinutes <= 0 && alertSettings.DefaultEndingSoonHours > 0 {
+		w.EndingSoonMinutes = int(alertSettings.DefaultEndingSoonHours * 60)
+	}
+
 	sorts := []string{"newlyListed"}
 	if wantsAuctions(w.BuyingOptions) {
 		sorts = append(sorts, "endingSoonest")
@@ -247,7 +252,6 @@ func (e *Engine) scanWatch(ctx context.Context, w config.WatchProfile, stats *Sc
 		return candidates[i].listing.TotalPrice < candidates[j].listing.TotalPrice
 	})
 
-	alertSettings := e.store.GetAlertSettings(ctx, e.cfg.Notify)
 	maxAlerts := alertSettings.MaxAlertsPerWatch
 	if maxAlerts <= 0 {
 		maxAlerts = 2
@@ -521,12 +525,16 @@ func EvaluateDeal(w config.WatchProfile, l *store.Listing, trend *store.TrendSta
 	if isAuction(l.BuyingOptions) && l.EndTime != nil {
 		remaining := l.EndTime.Sub(now)
 		if remaining > 0 && remaining <= time.Duration(w.EndingSoonMinutes)*time.Minute {
+			remLabel := fmt.Sprintf("%dm", int(remaining.Minutes()))
+			if remaining >= time.Hour {
+				remLabel = fmt.Sprintf("%dh %dm", int(remaining.Hours()), int(remaining.Minutes())%60)
+			}
 			if trend != nil && trend.SampleCount >= minComps && trend.Median > 0 {
 				if l.TotalPrice < trend.Median {
-					return true, fmt.Sprintf("Auction ending in %dm below median (%.2f %s)", int(remaining.Minutes()), trend.Median, trend.Currency)
+					return true, fmt.Sprintf("Auction ending in %s below median (%.2f %s)", remLabel, trend.Median, trend.Currency)
 				}
 			} else {
-				return true, fmt.Sprintf("Auction ending in %dm (%d bids)", int(remaining.Minutes()), l.BidCount)
+				return true, fmt.Sprintf("Auction ending in %s (%d bids)", remLabel, l.BidCount)
 			}
 		}
 	}

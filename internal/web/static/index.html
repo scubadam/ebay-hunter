@@ -215,8 +215,8 @@
         </div>
       </div>
       <div class="field-row">
-        <div class="field"><label>Poll Every (mins, 0=default 10m)</label><input id="wPollMin" type="number" min="0" value="0" /></div>
-        <div class="field"><label>Ending Soon Window (mins)</label><input id="wEndMin" type="number" value="60" /></div>
+        <div class="field"><label>Poll Every (mins, 0=10m)</label><input id="wPollMin" type="number" min="0" value="0" /></div>
+        <div class="field"><label>Ending Soon Override (hrs, 0=global)</label><input id="wEndHrs" type="number" step="0.5" min="0" value="0" /></div>
       </div>
       <div class="field"><label>Exclude Keywords (comma separated)</label><input id="wExcl" placeholder="3d print, proxy, recast, bits, empty box" /></div>
       <div class="field"><label>AI Gotcha Checklist (photos & description)</label><textarea id="wGotcha" rows="4" placeholder="What should Gemini check in the photos and description?"></textarea></div>
@@ -254,10 +254,17 @@
           <label><input type="checkbox" id="asCaution" /> Also alert on ⚠️ Caution verdicts (off = ✅ Clean only)</label>
         </div>
       </div>
-      <div class="field">
-        <label>Max Alerts per Watch per Scan (cheapest first)</label>
-        <input id="asMax" type="number" min="1" max="20" value="2" />
+      <div class="field-row">
+        <div class="field">
+          <label>Default Ending Soon (hours)</label>
+          <input id="asEndHrs" type="number" step="0.5" min="0.5" max="72" value="10" />
+        </div>
+        <div class="field">
+          <label>Max Alerts / Watch / Scan</label>
+          <input id="asMax" type="number" min="1" max="20" value="2" />
+        </div>
       </div>
+      <div style="font-size:11px;color:var(--muted);margin:-6px 0 10px;">Tip: 10h alerts you before bed for overnight auctions so you can queue a Gixen snipe.</div>
       <div class="field">
         <div class="checks">
           <label><input type="checkbox" id="asQuietOn" /> Enable Quiet Hours (UK local time — scanning still runs)</label>
@@ -367,13 +374,18 @@
         if (!list.length) {
           html += '<div class="empty">No watches configured yet.</div>';
         } else {
-          html += list.map(w => `
+          html += list.map(w => {
+            const alertParts = [];
+            if (w.alert_on_bin !== false) alertParts.push('BIN/Offer');
+            if (w.alert_on_ending_soon !== false) alertParts.push(w.ending_soon_minutes > 0 ? `Ending ≤${(w.ending_soon_minutes/60).toFixed(w.ending_soon_minutes%60?1:0)}h` : 'Ending (global)');
+            const alertBadge = w.alerts_enabled === false ? '🔕 Muted' : `🔔 ${alertParts.join(' + ') || 'On'}`;
+            return `
             <div class="card ${w.paused ? 'paused-card' : ''}">
               <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
                 <div>
                   <div class="title" style="margin-bottom:2px;">${w.paused ? '⏸ ' : ''}${esc(w.name)}</div>
                   <div style="font-size:12px;color:var(--accent);margin-bottom:4px;">Query: "${esc(w.query)}"</div>
-                  <div style="font-size:12px;color:var(--muted);">Target £${Number(w.target_deal_price||0).toFixed(2)} · Max £${Number(w.max_total_price||0).toFixed(2)} · Every ${w.poll_interval_minutes || 10}m · ${(w.buying_options||[]).join(', ')}</div>
+                  <div style="font-size:12px;color:var(--muted);">Target £${Number(w.target_deal_price||0).toFixed(2)} · Max £${Number(w.max_total_price||0).toFixed(2)} · Every ${w.poll_interval_minutes || 10}m · ${alertBadge}</div>
                 </div>
                 <span class="tag ${w.paused ? 'caution' : 'clean'}">${w.paused ? 'Paused' : 'Active'}</span>
               </div>
@@ -386,7 +398,8 @@
                 <button class="btn btn-dismiss" title="${w.paused ? 'Resume' : 'Pause'}" onclick="toggleWatch('${esc(w.id)}', ${!w.paused})">${w.paused ? '▶' : '⏸'}</button>
                 <button class="btn btn-danger" style="flex:0 0 auto;padding:9px 10px;" title="Delete" onclick="deleteWatch('${esc(w.id)}', '${esc(w.name)}')">🗑</button>
               </div>
-            </div>`).join('');
+            </div>`;
+          }).join('');
         }
         el.innerHTML = html;
         return;
@@ -552,7 +565,7 @@
       document.getElementById('wAlertBIN').checked = !w || w.alert_on_bin !== false;
       document.getElementById('wAlertEnd').checked = !w || w.alert_on_ending_soon !== false;
       document.getElementById('wPollMin').value = w ? (w.poll_interval_minutes || 0) : 0;
-      document.getElementById('wEndMin').value = w ? (w.ending_soon_minutes || 60) : 60;
+      document.getElementById('wEndHrs').value = (w && w.ending_soon_minutes > 0) ? +(w.ending_soon_minutes / 60).toFixed(1) : 0;
       document.getElementById('wExcl').value = w ? (w.exclude_keywords || []).join(', ') : '';
       document.getElementById('wGotcha').value = w ? (w.gotcha_prompt || '') : '';
 
@@ -604,7 +617,7 @@
         alert_on_bin: document.getElementById('wAlertBIN').checked,
         alert_on_ending_soon: document.getElementById('wAlertEnd').checked,
         poll_interval_minutes: parseInt(document.getElementById('wPollMin').value, 10) || 0,
-        ending_soon_minutes: parseInt(document.getElementById('wEndMin').value, 10) || 60,
+        ending_soon_minutes: Math.round((parseFloat(document.getElementById('wEndHrs').value) || 0) * 60),
         exclude_keywords: excl,
         gotcha_prompt: document.getElementById('wGotcha').value.trim(),
         paused: existing ? !!existing.paused : false,
@@ -660,6 +673,7 @@
       const s = await res.json();
       document.getElementById('asEnabled').checked = s.enabled !== false;
       document.getElementById('asCaution').checked = !!s.alert_on_caution;
+      document.getElementById('asEndHrs').value = s.default_ending_soon_hours || 10;
       document.getElementById('asMax').value = s.max_alerts_per_watch || 2;
       document.getElementById('asQuietOn').checked = !!s.quiet_hours_enabled;
       document.getElementById('asQStart').value = s.quiet_start || '22:30';
@@ -675,6 +689,7 @@
       const payload = {
         enabled: document.getElementById('asEnabled').checked,
         alert_on_caution: document.getElementById('asCaution').checked,
+        default_ending_soon_hours: parseFloat(document.getElementById('asEndHrs').value) || 10,
         max_alerts_per_watch: parseInt(document.getElementById('asMax').value, 10) || 2,
         quiet_hours_enabled: document.getElementById('asQuietOn').checked,
         quiet_start: document.getElementById('asQStart').value || '22:30',
