@@ -187,6 +187,16 @@ func TestEngineScanValidateAlertAndReconcile(t *testing.T) {
 		t.Fatalf("expected 0 new alerts/validations on repeat scan, got %+v", stats2)
 	}
 
+	// Significant price drop (£48 -> £40) on already-alerted clean listing SHOULD re-alert!
+	eb.summaries[0].Price.Value = "40.00"
+	stats3, err := eng.ScanOnce(context.Background())
+	if err != nil {
+		t.Fatalf("third ScanOnce (price drop): %v", err)
+	}
+	if stats3.AlertsSent != 1 || len(not.alerts) != 2 {
+		t.Fatalf("expected price-drop re-alert, got stats=%+v totalAlerts=%d", stats3, len(not.alerts))
+	}
+
 	// Verify sold comp trend was stored
 	tr, err := st.GetTrendStats(context.Background(), "ddr4", 90)
 	if err != nil {

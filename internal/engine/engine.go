@@ -239,10 +239,15 @@ func (e *Engine) scanWatch(ctx context.Context, w config.WatchProfile, stats *Sc
 				stats.NewListings++
 			}
 
-			// Collect unalerted deal candidates so we can rank cheapest-first.
+			// Collect unalerted deal candidates (or previously alerted clean listings with a significant price drop).
 			isDeal, reason := EvaluateDeal(w, listing, trend, e.cfg.Poll.MinCompsForAuto, time.Now().UTC())
-			if isDeal && listing.AlertedAt == nil {
-				candidates = append(candidates, dealCandidate{listing: listing, reason: reason})
+			if isDeal {
+				if listing.AlertedAt == nil {
+					candidates = append(candidates, dealCandidate{listing: listing, reason: reason})
+				} else if isSignificantPriceDrop(listing) {
+					dropReason := fmt.Sprintf("📉 Price dropped %.2f → %.2f %s! (%s)", listing.AlertedPrice, listing.TotalPrice, listing.Currency, reason)
+					candidates = append(candidates, dealCandidate{listing: listing, reason: dropReason})
+				}
 			}
 		}
 	}
@@ -290,7 +295,7 @@ func (e *Engine) scanWatch(ctx context.Context, w config.WatchProfile, stats *Sc
 		if !shouldAlert(valRes.Verdict, alertSettings.AlertOnCaution) {
 			e.logger.Info("skipping alert due to AI verdict",
 				"watch", w.ID, "item_id", listing.ItemID, "verdict", valRes.Verdict, "flags", valRes.RedFlags)
-			_ = e.store.MarkAlerted(ctx, listing.ItemID, time.Now().UTC())
+			_ = e.store.MarkAlerted(ctx, listing.ItemID, listing.TotalPrice, time.Now().UTC())
 			continue
 		}
 
@@ -333,7 +338,7 @@ func (e *Engine) scanWatch(ctx context.Context, w config.WatchProfile, stats *Sc
 				continue
 			}
 		}
-		_ = e.store.MarkAlerted(ctx, listing.ItemID, time.Now().UTC())
+		_ = e.store.MarkAlerted(ctx, listing.ItemID, listing.TotalPrice, time.Now().UTC())
 		alertsThisWatch++
 		stats.AlertsSent++
 		e.logger.Info("deal alert sent",
@@ -585,6 +590,19 @@ func isAuction(opts []string) bool {
 
 func hasBuyingOption(opts []string, target string) bool {
 	return slices.Contains(opts, target)
+}
+
+// isSignificantPriceDrop returns true if a previously alerted clean listing dropped
+// by at least 10% or 5.00 currency units below the last alerted price.
+func isSignificantPriceDrop(l *store.Listing) bool {
+	if l.AlertedAt == nil || l.AIVerdict != ai.VerdictClean || l.AlertedPrice <= 0 {
+		return false
+	}
+	drop := l.AlertedPrice - l.TotalPrice
+	if drop <= 0 {
+		return false
+	}
+	return drop >= 5.0 || (drop/l.AlertedPrice) >= 0.10
 }
 
 func matchesWatchAlertRules(w config.WatchProfile, l *store.Listing, now time.Time) bool {

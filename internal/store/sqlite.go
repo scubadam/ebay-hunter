@@ -45,6 +45,7 @@ type Listing struct {
 	AISummary         string
 	AIRedFlags        []string
 	AlertedAt         *time.Time
+	AlertedPrice      float64
 	FirstSeenAt       time.Time
 	LastSeenAt        time.Time
 	EndedAt           *time.Time
@@ -126,6 +127,7 @@ CREATE TABLE IF NOT EXISTS listings (
 	ai_summary TEXT NOT NULL DEFAULT '',
 	ai_red_flags TEXT NOT NULL DEFAULT '[]',
 	alerted_at TEXT,
+	alerted_price REAL NOT NULL DEFAULT 0,
 	dismissed INTEGER NOT NULL DEFAULT 0,
 	first_seen_at TEXT NOT NULL,
 	last_seen_at TEXT NOT NULL,
@@ -199,6 +201,7 @@ CREATE TABLE IF NOT EXISTS settings (
 	}
 	// Idempotent column migrations for existing DBs.
 	_, _ = s.db.ExecContext(ctx, `ALTER TABLE listings ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.ExecContext(ctx, `ALTER TABLE listings ADD COLUMN alerted_price REAL NOT NULL DEFAULT 0`)
 	_, _ = s.db.ExecContext(ctx, `ALTER TABLE watches ADD COLUMN alerts_enabled INTEGER NOT NULL DEFAULT 1`)
 	_, _ = s.db.ExecContext(ctx, `ALTER TABLE watches ADD COLUMN alert_on_bin INTEGER NOT NULL DEFAULT 1`)
 	_, _ = s.db.ExecContext(ctx, `ALTER TABLE watches ADD COLUMN alert_on_ending_soon INTEGER NOT NULL DEFAULT 1`)
@@ -276,6 +279,7 @@ func (s *Store) UpsertListing(ctx context.Context, l *Listing) (isNew bool, pric
 		l.AISummary = existing.AISummary
 		l.AIRedFlags = existing.AIRedFlags
 		l.AlertedAt = existing.AlertedAt
+		l.AlertedPrice = existing.AlertedPrice
 		l.FirstSeenAt = existing.FirstSeenAt
 	}
 
@@ -297,7 +301,7 @@ func (s *Store) GetListing(ctx context.Context, itemID string) (*Listing, error)
 		       seller_username, seller_feedback_pct, current_price, shipping_cost,
 		       total_price, currency, bid_count, end_time, status,
 		       ai_verdict, ai_confidence, ai_summary, ai_red_flags,
-		       alerted_at, first_seen_at, last_seen_at, ended_at
+		       alerted_at, alerted_price, first_seen_at, last_seen_at, ended_at
 		FROM listings WHERE item_id = ?
 	`, itemID)
 	return scanListing(row)
@@ -313,7 +317,7 @@ func scanListing(scanner interface{ Scan(dest ...any) error }) (*Listing, error)
 		&l.SellerUsername, &l.SellerFeedbackPct, &l.CurrentPrice, &l.ShippingCost,
 		&l.TotalPrice, &l.Currency, &l.BidCount, &endStr, &l.Status,
 		&l.AIVerdict, &l.AIConfidence, &l.AISummary, &redFlagsJSON,
-		&alertedStr, &firstStr, &lastStr, &endedStr,
+		&alertedStr, &l.AlertedPrice, &firstStr, &lastStr, &endedStr,
 	)
 	if err != nil {
 		return nil, err
@@ -352,8 +356,8 @@ func (s *Store) SaveAIValidation(ctx context.Context, itemID, verdict string, co
 	return err
 }
 
-func (s *Store) MarkAlerted(ctx context.Context, itemID string, at time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE listings SET alerted_at = ? WHERE item_id = ?`, at.UTC().Format(time.RFC3339), itemID)
+func (s *Store) MarkAlerted(ctx context.Context, itemID string, price float64, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE listings SET alerted_at = ?, alerted_price = ? WHERE item_id = ?`, at.UTC().Format(time.RFC3339), price, itemID)
 	return err
 }
 
@@ -376,7 +380,7 @@ func (s *Store) ListStaleOrExpiredActive(ctx context.Context, now time.Time, sta
 		       seller_username, seller_feedback_pct, current_price, shipping_cost,
 		       total_price, currency, bid_count, end_time, status,
 		       ai_verdict, ai_confidence, ai_summary, ai_red_flags,
-		       alerted_at, first_seen_at, last_seen_at, ended_at
+		       alerted_at, alerted_price, first_seen_at, last_seen_at, ended_at
 		FROM listings
 		WHERE status = ?
 		  AND ((end_time IS NOT NULL AND end_time <= ?) OR last_seen_at <= ?)
@@ -808,7 +812,7 @@ func (s *Store) ListActiveListings(ctx context.Context, watchID, verdictFilter s
 		         seller_username, seller_feedback_pct, current_price, shipping_cost,
 		         total_price, currency, bid_count, end_time, status,
 		         ai_verdict, ai_confidence, ai_summary, ai_red_flags,
-		         alerted_at, first_seen_at, last_seen_at, ended_at
+		         alerted_at, alerted_price, first_seen_at, last_seen_at, ended_at
 		  FROM listings
 		  WHERE ` + strings.Join(where, " AND ") + `
 		  ORDER BY total_price ASC, last_seen_at DESC
