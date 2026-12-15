@@ -29,7 +29,7 @@ export AI_PROVIDER="gemini"
 export GEMINI_API_KEY="your-gemini-key"
 # Or for local Ollama VLM:
 # export AI_PROVIDER="ollama"
-# export OLLAMA_URL="http://192.168.1.14:11434"
+# export OLLAMA_URL="http://localhost:11434"
 # export OLLAMA_MODEL="qwen2.5vl:7b"
 
 # Configure at least one notifier:

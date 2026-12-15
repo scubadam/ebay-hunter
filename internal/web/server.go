@@ -370,12 +370,12 @@ func (s *Server) handleTestNotify(w http.ResponseWriter, r *http.Request) {
 	end := time.Now().UTC().Add(35 * time.Minute)
 	err := s.notifier.Send(r.Context(), notify.DealAlert{
 		WatchName:       "Test Alert",
-		Reason:          "Manual test from ebay.homelab Alert Settings",
+		Reason:          "Manual test from eBay Hunter Alert Settings",
 		SuggestedMaxBid: 42.00,
 		Listing: &store.Listing{
 			ItemID:        "v1|123456789012|0",
 			Title:         "eBay Hunter Test Notification",
-			URL:           "https://ebay.homelab",
+			URL:           "https://www.ebay.co.uk",
 			BuyingOptions: []string{"AUCTION"},
 			CurrentPrice:  35.00,
 			ShippingCost:  3.00,
