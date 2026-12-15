@@ -251,6 +251,27 @@ func (e *Engine) scanWatch(ctx context.Context, w config.WatchProfile, stats *Sc
 	return nil
 }
 
+// ValidateItem runs on-demand AI photo & description validation for any tracked listing by item_id.
+func (e *Engine) ValidateItem(ctx context.Context, itemID string) (*ai.ValidationResult, error) {
+	listing, err := e.store.GetListing(ctx, itemID)
+	if err != nil {
+		return nil, fmt.Errorf("lookup listing %s: %w", itemID, err)
+	}
+	var watch config.WatchProfile
+	found := false
+	for _, w := range e.cfg.Watches {
+		if w.ID == listing.WatchID {
+			watch = w
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("watch %q not found in config", listing.WatchID)
+	}
+	return e.validateListing(ctx, watch, listing)
+}
+
 func (e *Engine) validateListing(ctx context.Context, w config.WatchProfile, listing *store.Listing) (*ai.ValidationResult, error) {
 	detail, err := e.ebay.GetItem(ctx, listing.ItemID)
 	if err != nil {

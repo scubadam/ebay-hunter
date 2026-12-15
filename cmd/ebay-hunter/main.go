@@ -204,6 +204,7 @@ func main() {
 		default:
 		}
 	}, logger)
+	webSrv.SetValidator(eng.ValidateItem)
 	go func() {
 		if err := webSrv.ListenAndServe(ctx, addr); err != nil && ctx.Err() == nil {
 			logger.Error("web server stopped", "err", err)

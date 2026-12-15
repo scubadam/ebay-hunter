@@ -114,6 +114,7 @@
     }
     .btn-ebay { background: var(--accent); color: #0b1120; }
     .btn-gixen { background: #1e3a5f; color: #e0f2fe; }
+    .btn-ai { background: #312e81; color: #e0e7ff; }
     .btn-dismiss { flex: 0 0 auto; background: var(--card); color: var(--muted); padding: 9px 12px; }
     .comp-row {
       display: flex; justify-content: space-between; align-items: center; gap: 10px;
@@ -280,6 +281,9 @@
         const gixenBtn = isAuction
           ? `<button class="btn btn-gixen" onclick="snipeGixen('${esc(it.legacy_item_id)}', ${it.suggested_max_bid || 0}, '${esc(it.currency)}')">🎯 Gixen${it.suggested_max_bid > 0 ? ' (' + fmtCur(it.suggested_max_bid, it.currency) + ')' : ''}</button>`
           : '';
+        const aiBtn = !it.ai_verdict
+          ? `<button class="btn btn-ai" id="ai-${esc(it.legacy_item_id)}" onclick="reviewAI('${esc(it.item_id)}', '${esc(it.legacy_item_id)}')">🤖 AI Review</button>`
+          : '';
         return `
           <div class="card" id="card-${esc(it.legacy_item_id)}">
             <div class="card-top">
@@ -303,6 +307,7 @@
             ${it.ai_summary ? `<div class="ai-box">${esc(it.ai_summary)}${(it.ai_red_flags && it.ai_red_flags.length) ? `<div class="flags">⚑ ${esc(it.ai_red_flags.join(' · '))}</div>` : ''}</div>` : ''}
             <div class="actions">
               <a class="btn btn-ebay" href="${esc(it.url)}" target="_blank" rel="noopener">Open eBay</a>
+              ${aiBtn}
               ${gixenBtn}
               <button class="btn btn-dismiss" onclick="dismissItem('${esc(it.item_id)}', '${esc(it.legacy_item_id)}')">✕</button>
             </div>
@@ -335,6 +340,26 @@
       try { await navigator.clipboard.writeText(legacyId); } catch (_) {}
       showToast(`Copied #${legacyId}${maxBid > 0 ? ' · Max bid ' + fmtCur(maxBid, cur) : ''}`);
       window.open('https://www.gixen.com/index.php', '_blank', 'noopener');
+    }
+
+    async function reviewAI(itemId, legacyId) {
+      const btn = document.getElementById('ai-' + legacyId);
+      if (btn) { btn.disabled = true; btn.textContent = 'Checking…'; }
+      try {
+        const res = await fetch('/api/listings/validate', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({item_id: itemId})
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'AI review failed');
+        showToast(`AI Verdict: ${(data.validation.verdict || '').toUpperCase()} (${data.validation.confidence}%)`);
+        await loadOverview();
+        await loadContent();
+      } catch (err) {
+        showToast('AI review error: ' + err.message);
+        if (btn) { btn.disabled = false; btn.textContent = '🤖 AI Review'; }
+      }
     }
 
     async function dismissItem(itemId, legacyId) {

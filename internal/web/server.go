@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/scubadam/ebay-hunter/internal/ai"
 	"github.com/scubadam/ebay-hunter/internal/config"
 	"github.com/scubadam/ebay-hunter/internal/notify"
 	"github.com/scubadam/ebay-hunter/internal/store"
@@ -22,12 +23,16 @@ var staticFS embed.FS
 // ScanTrigger triggers an asynchronous scan cycle.
 type ScanTrigger func()
 
+// ItemValidator runs on-demand AI validation for a single tracked listing.
+type ItemValidator func(ctx context.Context, itemID string) (*ai.ValidationResult, error)
+
 type Server struct {
-	cfg      *config.Config
-	store    *store.Store
-	trigger  ScanTrigger
-	logger   *slog.Logger
-	scanning atomic.Bool
+	cfg       *config.Config
+	store     *store.Store
+	trigger   ScanTrigger
+	validator ItemValidator
+	logger    *slog.Logger
+	scanning  atomic.Bool
 }
 
 func NewServer(cfg *config.Config, st *store.Store, trigger ScanTrigger, logger *slog.Logger) *Server {
@@ -42,6 +47,10 @@ func NewServer(cfg *config.Config, st *store.Store, trigger ScanTrigger, logger 
 	}
 }
 
+func (s *Server) SetValidator(v ItemValidator) {
+	s.validator = v
+}
+
 func (s *Server) SetScanning(v bool) {
 	s.scanning.Store(v)
 }
@@ -54,6 +63,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/comps", s.handleComps)
 	mux.HandleFunc("POST /api/comps/import", s.handleImportComps)
 	mux.HandleFunc("POST /api/listings/dismiss", s.handleDismiss)
+	mux.HandleFunc("POST /api/listings/validate", s.handleValidateListing)
 	mux.HandleFunc("POST /api/scan", s.handleTriggerScan)
 
 	sub, _ := fs.Sub(staticFS, "static")
@@ -249,6 +259,26 @@ func (s *Server) handleDismiss(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"dismissed": true})
+}
+
+func (s *Server) handleValidateListing(w http.ResponseWriter, r *http.Request) {
+	if s.validator == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "on-demand AI validator not configured"})
+		return
+	}
+	var body struct {
+		ItemID string `json:"item_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.ItemID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "item_id is required"})
+		return
+	}
+	res, err := s.validator(r.Context(), body.ItemID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"validation": res})
 }
 
 func (s *Server) handleTriggerScan(w http.ResponseWriter, _ *http.Request) {
