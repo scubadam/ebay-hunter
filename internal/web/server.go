@@ -52,6 +52,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/listings", s.handleListings)
 	mux.HandleFunc("GET /api/comps", s.handleComps)
+	mux.HandleFunc("POST /api/comps/import", s.handleImportComps)
 	mux.HandleFunc("POST /api/listings/dismiss", s.handleDismiss)
 	mux.HandleFunc("POST /api/scan", s.handleTriggerScan)
 
@@ -215,6 +216,24 @@ func (s *Server) handleComps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"comps": items})
+}
+
+func (s *Server) handleImportComps(w http.ResponseWriter, r *http.Request) {
+	var items []store.SoldComp
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&items); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json array of sold comps"})
+		return
+	}
+	imported := 0
+	for _, c := range items {
+		if c.WatchID == "" || c.TotalPrice <= 0 {
+			continue
+		}
+		if err := s.store.InsertSoldComp(r.Context(), c); err == nil {
+			imported++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"imported": imported})
 }
 
 func (s *Server) handleDismiss(w http.ResponseWriter, r *http.Request) {
