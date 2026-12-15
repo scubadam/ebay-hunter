@@ -210,6 +210,7 @@ func main() {
 		}
 	}, logger)
 	webSrv.SetValidator(eng.ValidateItem)
+	webSrv.SetNotifier(notifier)
 	if gen, ok := validator.(ai.WatchGenerator); ok {
 		webSrv.SetGenerator(gen)
 	}

@@ -34,6 +34,7 @@ type Server struct {
 	validator     ItemValidator
 	generator     ai.WatchGenerator
 	compsProvider comps.Provider
+	notifier      notify.Notifier
 	logger        *slog.Logger
 	scanning      atomic.Bool
 }
@@ -62,6 +63,10 @@ func (s *Server) SetCompsProvider(p comps.Provider) {
 	s.compsProvider = p
 }
 
+func (s *Server) SetNotifier(n notify.Notifier) {
+	s.notifier = n
+}
+
 func (s *Server) SetScanning(v bool) {
 	s.scanning.Store(v)
 }
@@ -76,7 +81,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/watches/tune", s.handleTuneWatch)
 	mux.HandleFunc("POST /api/watches/import", s.handleImportWatches)
 	mux.HandleFunc("POST /api/watches/toggle", s.handleToggleWatch)
+	mux.HandleFunc("POST /api/watches/alerts", s.handleToggleWatchAlerts)
 	mux.HandleFunc("DELETE /api/watches", s.handleDeleteWatch)
+	mux.HandleFunc("GET /api/settings/alerts", s.handleGetAlertSettings)
+	mux.HandleFunc("POST /api/settings/alerts", s.handleSaveAlertSettings)
+	mux.HandleFunc("POST /api/notify/test", s.handleTestNotify)
 	mux.HandleFunc("GET /api/listings", s.handleListings)
 	mux.HandleFunc("GET /api/comps", s.handleComps)
 	mux.HandleFunc("POST /api/comps/import", s.handleImportComps)
@@ -317,6 +326,75 @@ func (s *Server) handleToggleWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": body.ID, "paused": body.Paused})
+}
+
+func (s *Server) handleToggleWatchAlerts(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID            string `json:"id"`
+		AlertsEnabled bool   `json:"alerts_enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.ID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id is required"})
+		return
+	}
+	if err := s.store.SetWatchAlertsEnabled(r.Context(), body.ID, body.AlertsEnabled); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": body.ID, "alerts_enabled": body.AlertsEnabled})
+}
+
+func (s *Server) handleGetAlertSettings(w http.ResponseWriter, r *http.Request) {
+	as := s.store.GetAlertSettings(r.Context(), s.cfg.Notify)
+	writeJSON(w, http.StatusOK, as)
+}
+
+func (s *Server) handleSaveAlertSettings(w http.ResponseWriter, r *http.Request) {
+	var as store.AlertSettings
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&as); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid settings JSON"})
+		return
+	}
+	if err := s.store.SaveAlertSettings(r.Context(), as); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, as)
+}
+
+func (s *Server) handleTestNotify(w http.ResponseWriter, r *http.Request) {
+	if s.notifier == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no notification channel configured"})
+		return
+	}
+	end := time.Now().UTC().Add(35 * time.Minute)
+	err := s.notifier.Send(r.Context(), notify.DealAlert{
+		WatchName:       "Test Alert",
+		Reason:          "Manual test from ebay.homelab Alert Settings",
+		SuggestedMaxBid: 42.00,
+		Listing: &store.Listing{
+			ItemID:        "v1|123456789012|0",
+			Title:         "eBay Hunter Test Notification",
+			URL:           "https://ebay.homelab",
+			BuyingOptions: []string{"AUCTION"},
+			CurrentPrice:  35.00,
+			ShippingCost:  3.00,
+			TotalPrice:    38.00,
+			Currency:      "GBP",
+			BidCount:      2,
+			EndTime:       &end,
+		},
+		Validation: &ai.ValidationResult{
+			Verdict:    ai.VerdictClean,
+			Confidence: 99,
+			Summary:    "Notifications are working cleanly!",
+		},
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sent": true})
 }
 
 func (s *Server) handleDeleteWatch(w http.ResponseWriter, r *http.Request) {

@@ -180,15 +180,26 @@ CREATE TABLE IF NOT EXISTS watches (
 	gotcha_prompt TEXT NOT NULL DEFAULT '',
 	result_limit INTEGER NOT NULL DEFAULT 50,
 	paused INTEGER NOT NULL DEFAULT 0,
+	alerts_enabled INTEGER NOT NULL DEFAULT 1,
+	alert_on_bin INTEGER NOT NULL DEFAULT 1,
+	alert_on_ending_soon INTEGER NOT NULL DEFAULT 1,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
 );
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
 	}
-	// Idempotent column migration for existing DBs created before dismissed column existed.
+	// Idempotent column migrations for existing DBs.
 	_, _ = s.db.ExecContext(ctx, `ALTER TABLE listings ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.ExecContext(ctx, `ALTER TABLE watches ADD COLUMN alerts_enabled INTEGER NOT NULL DEFAULT 1`)
+	_, _ = s.db.ExecContext(ctx, `ALTER TABLE watches ADD COLUMN alert_on_bin INTEGER NOT NULL DEFAULT 1`)
+	_, _ = s.db.ExecContext(ctx, `ALTER TABLE watches ADD COLUMN alert_on_ending_soon INTEGER NOT NULL DEFAULT 1`)
 	return nil
 }
 
@@ -452,10 +463,10 @@ func (s *Store) UpsertWatch(ctx context.Context, w config.WatchProfile) error {
 	buyJSON, _ := json.Marshal(w.BuyingOptions)
 	condJSON, _ := json.Marshal(w.Conditions)
 	exclJSON, _ := json.Marshal(w.ExcludeKeywords)
-	pausedInt := 0
-	if w.Paused {
-		pausedInt = 1
-	}
+	pausedInt := boolToInt(w.Paused)
+	alertsInt := boolToInt(w.IsAlertsEnabled())
+	binInt := boolToInt(w.IsAlertOnBIN())
+	endingInt := boolToInt(w.IsAlertOnEndingSoon())
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	_, err := s.db.ExecContext(ctx, `
@@ -463,8 +474,9 @@ func (s *Store) UpsertWatch(ctx context.Context, w config.WatchProfile) error {
 			id, name, query, category_ids, buying_options, conditions, exclude_keywords,
 			max_total_price, target_deal_price, deal_discount_pct, ending_soon_minutes,
 			min_seller_feedback_pct, max_photos, gotcha_prompt, result_limit, paused,
+			alerts_enabled, alert_on_bin, alert_on_ending_soon,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			query = excluded.query,
@@ -481,13 +493,97 @@ func (s *Store) UpsertWatch(ctx context.Context, w config.WatchProfile) error {
 			gotcha_prompt = excluded.gotcha_prompt,
 			result_limit = excluded.result_limit,
 			paused = excluded.paused,
+			alerts_enabled = excluded.alerts_enabled,
+			alert_on_bin = excluded.alert_on_bin,
+			alert_on_ending_soon = excluded.alert_on_ending_soon,
 			updated_at = excluded.updated_at
 	`,
 		w.ID, w.Name, w.Query, string(catJSON), string(buyJSON), string(condJSON), string(exclJSON),
 		w.MaxTotalPrice, w.TargetDealPrice, w.DealDiscountPct, w.EndingSoonMinutes,
 		w.MinSellerFeedbackPct, w.MaxPhotos, w.GotchaPrompt, w.Limit, pausedInt,
+		alertsInt, binInt, endingInt,
 		now, now,
 	)
+	return err
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+func (s *Store) SetWatchAlertsEnabled(ctx context.Context, id string, enabled bool) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE watches SET alerts_enabled = ?, updated_at = ? WHERE id = ?`, boolToInt(enabled), time.Now().UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// AlertSettings stores global notification preferences persisted in SQLite.
+type AlertSettings struct {
+	Enabled           bool   `json:"enabled"`
+	AlertOnCaution    bool   `json:"alert_on_caution"`
+	MaxAlertsPerWatch int    `json:"max_alerts_per_watch"`
+	QuietHoursEnabled bool   `json:"quiet_hours_enabled"`
+	QuietStart        string `json:"quiet_start"` // HH:MM (local TZ, e.g. 22:30)
+	QuietEnd          string `json:"quiet_end"`   // HH:MM (local TZ, e.g. 07:30)
+}
+
+func DefaultAlertSettings(cfg config.NotifyConfig) AlertSettings {
+	maxA := cfg.MaxAlertsPerWatch
+	if maxA <= 0 {
+		maxA = 2
+	}
+	return AlertSettings{
+		Enabled:           true,
+		AlertOnCaution:    cfg.AlertOnCaution,
+		MaxAlertsPerWatch: maxA,
+		QuietHoursEnabled: false,
+		QuietStart:        "22:30",
+		QuietEnd:          "07:30",
+	}
+}
+
+func (s *Store) GetAlertSettings(ctx context.Context, fallback config.NotifyConfig) AlertSettings {
+	def := DefaultAlertSettings(fallback)
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'alert_settings'`).Scan(&raw)
+	if err != nil || raw == "" {
+		return def
+	}
+	var out AlertSettings
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return def
+	}
+	if out.MaxAlertsPerWatch <= 0 {
+		out.MaxAlertsPerWatch = def.MaxAlertsPerWatch
+	}
+	if out.QuietStart == "" {
+		out.QuietStart = "22:30"
+	}
+	if out.QuietEnd == "" {
+		out.QuietEnd = "07:30"
+	}
+	return out
+}
+
+func (s *Store) SaveAlertSettings(ctx context.Context, as AlertSettings) error {
+	if as.MaxAlertsPerWatch <= 0 {
+		as.MaxAlertsPerWatch = 2
+	}
+	raw, _ := json.Marshal(as)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO settings (key, value) VALUES ('alert_settings', ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+	`, string(raw))
 	return err
 }
 
@@ -515,7 +611,8 @@ func (s *Store) DeleteWatch(ctx context.Context, id string) error {
 func (s *Store) ListWatches(ctx context.Context, includePaused bool) ([]config.WatchProfile, error) {
 	q := `SELECT id, name, query, category_ids, buying_options, conditions, exclude_keywords,
 	             max_total_price, target_deal_price, deal_discount_pct, ending_soon_minutes,
-	             min_seller_feedback_pct, max_photos, gotcha_prompt, result_limit, paused
+	             min_seller_feedback_pct, max_photos, gotcha_prompt, result_limit, paused,
+	             alerts_enabled, alert_on_bin, alert_on_ending_soon
 	      FROM watches`
 	if !includePaused {
 		q += ` WHERE paused = 0`
@@ -532,11 +629,12 @@ func (s *Store) ListWatches(ctx context.Context, includePaused bool) ([]config.W
 	for rows.Next() {
 		var w config.WatchProfile
 		var catJSON, buyJSON, condJSON, exclJSON string
-		var pausedInt int
+		var pausedInt, alertsInt, binInt, endingInt int
 		if err := rows.Scan(
 			&w.ID, &w.Name, &w.Query, &catJSON, &buyJSON, &condJSON, &exclJSON,
 			&w.MaxTotalPrice, &w.TargetDealPrice, &w.DealDiscountPct, &w.EndingSoonMinutes,
 			&w.MinSellerFeedbackPct, &w.MaxPhotos, &w.GotchaPrompt, &w.Limit, &pausedInt,
+			&alertsInt, &binInt, &endingInt,
 		); err != nil {
 			return nil, err
 		}
@@ -545,6 +643,9 @@ func (s *Store) ListWatches(ctx context.Context, includePaused bool) ([]config.W
 		_ = json.Unmarshal([]byte(condJSON), &w.Conditions)
 		_ = json.Unmarshal([]byte(exclJSON), &w.ExcludeKeywords)
 		w.Paused = pausedInt != 0
+		w.AlertsEnabled = boolPtr(alertsInt != 0)
+		w.AlertOnBIN = boolPtr(binInt != 0)
+		w.AlertOnEndingSoon = boolPtr(endingInt != 0)
 		out = append(out, w)
 	}
 	return out, rows.Err()

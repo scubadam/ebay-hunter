@@ -156,7 +156,10 @@
 <body>
   <header>
     <div class="brand">🎯 eBay Hunter <span id="mkt">EBAY_GB</span></div>
-    <button class="btn-scan" id="scanBtn" onclick="triggerScan()">Scan Now</button>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <button class="btn-dismiss" style="border:1px solid var(--border);border-radius:99px;padding:6px 11px;cursor:pointer;font-size:14px;" title="Alert Settings" onclick="openAlertsModal()">🔔</button>
+      <button class="btn-scan" id="scanBtn" onclick="triggerScan()">Scan All</button>
+    </div>
   </header>
 
   <div class="chips" id="watchChips"></div>
@@ -203,6 +206,15 @@
           <label><input type="checkbox" id="optAUC" checked /> Auction</label>
         </div>
       </div>
+      <div class="field">
+        <label>Watch Alerts</label>
+        <div class="checks">
+          <label><input type="checkbox" id="wAlertsOn" checked /> Alerts Enabled</label>
+          <label><input type="checkbox" id="wAlertBIN" checked /> New BIN / Offer</label>
+          <label><input type="checkbox" id="wAlertEnd" checked /> Auction Ending Soon</label>
+        </div>
+      </div>
+      <div class="field"><label>Ending Soon Window (minutes before close)</label><input id="wEndMin" type="number" value="60" /></div>
       <div class="field"><label>Exclude Keywords (comma separated)</label><input id="wExcl" placeholder="3d print, proxy, recast, bits, empty box" /></div>
       <div class="field"><label>AI Gotcha Checklist (photos & description)</label><textarea id="wGotcha" rows="4" placeholder="What should Gemini check in the photos and description?"></textarea></div>
       <div id="genCompsPreview" style="display:none;margin-bottom:10px;"></div>
@@ -224,6 +236,37 @@
       </div>
       <div class="actions">
         <button class="btn btn-ai" id="aiGenBtn" onclick="runAIGenerate()">✨ Generate &amp; Check UK Prices</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-bg" id="alertsModal" onclick="if(event.target===this)closeAlertsModal()">
+    <div class="modal">
+      <h3><span>🔔 Alert Settings</span><button class="btn-dismiss" style="border:none;border-radius:8px;cursor:pointer;" onclick="closeAlertsModal()">✕</button></h3>
+      <div class="field">
+        <div class="checks">
+          <label><input type="checkbox" id="asEnabled" checked /> Master ntfy Alerts Enabled</label>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="asCaution" /> Also alert on ⚠️ Caution verdicts (off = ✅ Clean only)</label>
+        </div>
+      </div>
+      <div class="field">
+        <label>Max Alerts per Watch per Scan (cheapest first)</label>
+        <input id="asMax" type="number" min="1" max="20" value="2" />
+      </div>
+      <div class="field">
+        <div class="checks">
+          <label><input type="checkbox" id="asQuietOn" /> Enable Quiet Hours (UK local time — scanning still runs)</label>
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>Quiet Start</label><input id="asQStart" type="time" value="22:30" /></div>
+        <div class="field"><label>Quiet End</label><input id="asQEnd" type="time" value="07:30" /></div>
+      </div>
+      <div class="actions" style="margin-top:12px;">
+        <button class="btn btn-ebay" onclick="saveAlertSettings()">Save Settings</button>
+        <button class="btn btn-gixen" onclick="sendTestAlert()">Send Test Alert</button>
       </div>
     </div>
   </div>
@@ -334,9 +377,11 @@
               ${w.gotcha_prompt ? `<div class="ai-box" style="max-height:72px;overflow:hidden;">${esc(w.gotcha_prompt)}</div>` : ''}
               <div class="actions">
                 <button class="btn btn-gixen" onclick="openWatchModal('${esc(w.id)}')">✏️ Edit</button>
-                <button class="btn btn-ai" id="tune-${esc(w.id)}" onclick="tuneWatch('${esc(w.id)}')">🔧 AI Tune</button>
-                <button class="btn btn-dismiss" onclick="toggleWatch('${esc(w.id)}', ${!w.paused})">${w.paused ? '▶' : '⏸'}</button>
-                <button class="btn btn-danger" style="flex:0 0 auto;padding:9px 12px;" onclick="deleteWatch('${esc(w.id)}', '${esc(w.name)}')">🗑</button>
+                <button class="btn btn-ai" id="tune-${esc(w.id)}" onclick="tuneWatch('${esc(w.id)}')">🔧 Tune</button>
+                <button class="btn btn-dismiss" title="Scan this watch now" onclick="scanSingleWatch('${esc(w.id)}')">🔄</button>
+                <button class="btn btn-dismiss" title="${w.alerts_enabled === false ? 'Unmute alerts' : 'Mute alerts'}" onclick="toggleWatchAlerts('${esc(w.id)}', ${w.alerts_enabled === false})">${w.alerts_enabled === false ? '🔕' : '🔔'}</button>
+                <button class="btn btn-dismiss" title="${w.paused ? 'Resume' : 'Pause'}" onclick="toggleWatch('${esc(w.id)}', ${!w.paused})">${w.paused ? '▶' : '⏸'}</button>
+                <button class="btn btn-danger" style="flex:0 0 auto;padding:9px 10px;" title="Delete" onclick="deleteWatch('${esc(w.id)}', '${esc(w.name)}')">🗑</button>
               </div>
             </div>`).join('');
         }
@@ -500,6 +545,10 @@
       document.getElementById('optBIN').checked = opts.includes('FIXED_PRICE');
       document.getElementById('optBO').checked = opts.includes('BEST_OFFER');
       document.getElementById('optAUC').checked = opts.includes('AUCTION');
+      document.getElementById('wAlertsOn').checked = !w || w.alerts_enabled !== false;
+      document.getElementById('wAlertBIN').checked = !w || w.alert_on_bin !== false;
+      document.getElementById('wAlertEnd').checked = !w || w.alert_on_ending_soon !== false;
+      document.getElementById('wEndMin').value = w ? (w.ending_soon_minutes || 60) : 60;
       document.getElementById('wExcl').value = w ? (w.exclude_keywords || []).join(', ') : '';
       document.getElementById('wGotcha').value = w ? (w.gotcha_prompt || '') : '';
 
@@ -547,6 +596,10 @@
         deal_discount_pct: parseFloat(document.getElementById('wDisc').value) || 15,
         min_seller_feedback_pct: parseFloat(document.getElementById('wFb').value) || 98,
         buying_options: opts,
+        alerts_enabled: document.getElementById('wAlertsOn').checked,
+        alert_on_bin: document.getElementById('wAlertBIN').checked,
+        alert_on_ending_soon: document.getElementById('wAlertEnd').checked,
+        ending_soon_minutes: parseInt(document.getElementById('wEndMin').value, 10) || 60,
         exclude_keywords: excl,
         gotcha_prompt: document.getElementById('wGotcha').value.trim(),
         paused: existing ? !!existing.paused : false,
@@ -579,6 +632,64 @@
       showToast(paused ? 'Watch paused' : 'Watch resumed');
       await loadOverview();
       await loadContent();
+    }
+
+    async function toggleWatchAlerts(id, enabled) {
+      await fetch('/api/watches/alerts', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({id, alerts_enabled: enabled})
+      });
+      showToast(enabled ? '🔔 Alerts enabled for watch' : '🔕 Alerts muted for watch');
+      await loadContent();
+    }
+
+    async function scanSingleWatch(id) {
+      await fetch('/api/scan?watch=' + encodeURIComponent(id), {method: 'POST'});
+      showToast('🔄 Scanning watch — refreshing in 6s');
+      setTimeout(() => { loadOverview(); loadContent(); }, 6000);
+    }
+
+    async function openAlertsModal() {
+      const res = await fetch('/api/settings/alerts');
+      const s = await res.json();
+      document.getElementById('asEnabled').checked = s.enabled !== false;
+      document.getElementById('asCaution').checked = !!s.alert_on_caution;
+      document.getElementById('asMax').value = s.max_alerts_per_watch || 2;
+      document.getElementById('asQuietOn').checked = !!s.quiet_hours_enabled;
+      document.getElementById('asQStart').value = s.quiet_start || '22:30';
+      document.getElementById('asQEnd').value = s.quiet_end || '07:30';
+      document.getElementById('alertsModal').classList.add('open');
+    }
+
+    function closeAlertsModal() {
+      document.getElementById('alertsModal').classList.remove('open');
+    }
+
+    async function saveAlertSettings() {
+      const payload = {
+        enabled: document.getElementById('asEnabled').checked,
+        alert_on_caution: document.getElementById('asCaution').checked,
+        max_alerts_per_watch: parseInt(document.getElementById('asMax').value, 10) || 2,
+        quiet_hours_enabled: document.getElementById('asQuietOn').checked,
+        quiet_start: document.getElementById('asQStart').value || '22:30',
+        quiet_end: document.getElementById('asQEnd').value || '07:30'
+      };
+      const res = await fetch('/api/settings/alerts', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) { showToast('Failed to save alert settings'); return; }
+      closeAlertsModal();
+      showToast('🔔 Alert settings saved!');
+    }
+
+    async function sendTestAlert() {
+      const res = await fetch('/api/notify/test', {method: 'POST'});
+      const data = await res.json();
+      if (!res.ok) { showToast('Test failed: ' + (data.error || 'error')); return; }
+      showToast('📲 Test alert sent to ntfy!');
     }
 
     async function tuneWatch(id) {

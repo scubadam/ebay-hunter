@@ -214,10 +214,12 @@ func (e *Engine) scanWatch(ctx context.Context, w config.WatchProfile, stats *Sc
 		return candidates[i].listing.TotalPrice < candidates[j].listing.TotalPrice
 	})
 
-	maxAlerts := e.cfg.Notify.MaxAlertsPerWatch
+	alertSettings := e.store.GetAlertSettings(ctx, e.cfg.Notify)
+	maxAlerts := alertSettings.MaxAlertsPerWatch
 	if maxAlerts <= 0 {
 		maxAlerts = 2
 	}
+	inQuietHours := alertSettings.QuietHoursEnabled && isInQuietHours(time.Now(), alertSettings.QuietStart, alertSettings.QuietEnd)
 	alertsThisWatch := 0
 
 	for _, cand := range candidates {
@@ -248,10 +250,21 @@ func (e *Engine) scanWatch(ctx context.Context, w config.WatchProfile, stats *Sc
 			}
 		}
 
-		if !shouldAlert(valRes.Verdict, e.cfg.Notify.AlertOnCaution) {
+		if !shouldAlert(valRes.Verdict, alertSettings.AlertOnCaution) {
 			e.logger.Info("skipping alert due to AI verdict",
 				"watch", w.ID, "item_id", listing.ItemID, "verdict", valRes.Verdict, "flags", valRes.RedFlags)
 			_ = e.store.MarkAlerted(ctx, listing.ItemID, time.Now().UTC())
+			continue
+		}
+
+		// Respect global alerts toggle, quiet hours, and per-watch alert preferences.
+		if !alertSettings.Enabled || !w.IsAlertsEnabled() || !matchesWatchAlertRules(w, listing, time.Now().UTC()) {
+			alertsThisWatch++
+			continue
+		}
+		if inQuietHours {
+			e.logger.Info("suppressing alert during quiet hours", "watch", w.ID, "item_id", listing.ItemID)
+			alertsThisWatch++
 			continue
 		}
 
@@ -531,4 +544,50 @@ func isAuction(opts []string) bool {
 
 func hasBuyingOption(opts []string, target string) bool {
 	return slices.Contains(opts, target)
+}
+
+func matchesWatchAlertRules(w config.WatchProfile, l *store.Listing, now time.Time) bool {
+	isBINOrBO := hasBuyingOption(l.BuyingOptions, "FIXED_PRICE") || hasBuyingOption(l.BuyingOptions, "BEST_OFFER")
+	if isBINOrBO && w.IsAlertOnBIN() {
+		return true
+	}
+	if isAuction(l.BuyingOptions) && w.IsAlertOnEndingSoon() {
+		if l.EndTime == nil {
+			return true
+		}
+		remaining := l.EndTime.Sub(now)
+		// Alert if auction is ending within ending_soon_minutes OR if BIN alerts are enabled and it's already a great price.
+		if remaining > 0 && remaining <= time.Duration(w.EndingSoonMinutes)*time.Minute {
+			return true
+		}
+		if w.IsAlertOnBIN() {
+			return true
+		}
+	}
+	return false
+}
+
+// isInQuietHours checks if local time `now` falls within [startHHMM, endHHMM), supporting overnight ranges (e.g. 22:30 -> 07:30).
+func isInQuietHours(now time.Time, startHHMM, endHHMM string) bool {
+	parseMin := func(s string) (int, bool) {
+		var h, m int
+		if _, err := fmt.Sscanf(strings.TrimSpace(s), "%d:%d", &h, &m); err != nil {
+			return 0, false
+		}
+		if h < 0 || h > 23 || m < 0 || m > 59 {
+			return 0, false
+		}
+		return h*60 + m, true
+	}
+	start, ok1 := parseMin(startHHMM)
+	end, ok2 := parseMin(endHHMM)
+	if !ok1 || !ok2 || start == end {
+		return false
+	}
+	cur := now.Hour()*60 + now.Minute()
+	if start < end {
+		return cur >= start && cur < end
+	}
+	// Overnight wrap (e.g. 22:30 to 07:30)
+	return cur >= start || cur < end
 }

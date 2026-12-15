@@ -77,7 +77,14 @@ type WatchProfile struct {
 	GotchaPrompt         string   `yaml:"gotcha_prompt" json:"gotcha_prompt"`
 	Limit                int      `yaml:"limit" json:"limit"` // Results per search query (max 200)
 	Paused               bool     `yaml:"paused,omitempty" json:"paused"`
+	AlertsEnabled        *bool    `yaml:"alerts_enabled,omitempty" json:"alerts_enabled,omitempty"`
+	AlertOnBIN           *bool    `yaml:"alert_on_bin,omitempty" json:"alert_on_bin,omitempty"`
+	AlertOnEndingSoon    *bool    `yaml:"alert_on_ending_soon,omitempty" json:"alert_on_ending_soon,omitempty"`
 }
+
+func (w WatchProfile) IsAlertsEnabled() bool     { return w.AlertsEnabled == nil || *w.AlertsEnabled }
+func (w WatchProfile) IsAlertOnBIN() bool        { return w.AlertOnBIN == nil || *w.AlertOnBIN }
+func (w WatchProfile) IsAlertOnEndingSoon() bool { return w.AlertOnEndingSoon == nil || *w.AlertOnEndingSoon }
 
 func (p PollConfig) Interval() time.Duration {
 	if p.IntervalSeconds <= 0 {
