@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/scubadam/ebay-hunter/internal/config"
 	_ "modernc.org/sqlite"
 )
 
@@ -161,6 +162,27 @@ CREATE TABLE IF NOT EXISTS sold_comps (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sold_comps_watch_date ON sold_comps(watch_id, sold_at);
+
+CREATE TABLE IF NOT EXISTS watches (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	query TEXT NOT NULL,
+	category_ids TEXT NOT NULL DEFAULT '[]',
+	buying_options TEXT NOT NULL DEFAULT '[]',
+	conditions TEXT NOT NULL DEFAULT '[]',
+	exclude_keywords TEXT NOT NULL DEFAULT '[]',
+	max_total_price REAL NOT NULL DEFAULT 0,
+	target_deal_price REAL NOT NULL DEFAULT 0,
+	deal_discount_pct REAL NOT NULL DEFAULT 15,
+	ending_soon_minutes INTEGER NOT NULL DEFAULT 60,
+	min_seller_feedback_pct REAL NOT NULL DEFAULT 98,
+	max_photos INTEGER NOT NULL DEFAULT 3,
+	gotcha_prompt TEXT NOT NULL DEFAULT '',
+	result_limit INTEGER NOT NULL DEFAULT 50,
+	paused INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
@@ -383,6 +405,149 @@ func (s *Store) ClearSoldComps(ctx context.Context, watchID string) error {
 	}
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sold_comps WHERE watch_id = ?`, watchID)
 	return err
+}
+
+// SeedWatchesIfEmpty populates the watches table from YAML config on first run.
+func (s *Store) SeedWatchesIfEmpty(ctx context.Context, profiles []config.WatchProfile) error {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM watches`).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	for _, w := range profiles {
+		if err := s.UpsertWatch(ctx, w); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// UpsertWatch inserts or updates a watch profile in SQLite.
+func (s *Store) UpsertWatch(ctx context.Context, w config.WatchProfile) error {
+	if strings.TrimSpace(w.ID) == "" {
+		return fmt.Errorf("watch id is required")
+	}
+	if strings.TrimSpace(w.Query) == "" {
+		return fmt.Errorf("watch query is required")
+	}
+	if w.Name == "" {
+		w.Name = w.ID
+	}
+	if w.DealDiscountPct <= 0 {
+		w.DealDiscountPct = 15
+	}
+	if w.EndingSoonMinutes <= 0 {
+		w.EndingSoonMinutes = 60
+	}
+	if w.MaxPhotos <= 0 {
+		w.MaxPhotos = 3
+	}
+	if w.Limit <= 0 || w.Limit > 200 {
+		w.Limit = 50
+	}
+
+	catJSON, _ := json.Marshal(w.CategoryIDs)
+	buyJSON, _ := json.Marshal(w.BuyingOptions)
+	condJSON, _ := json.Marshal(w.Conditions)
+	exclJSON, _ := json.Marshal(w.ExcludeKeywords)
+	pausedInt := 0
+	if w.Paused {
+		pausedInt = 1
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO watches (
+			id, name, query, category_ids, buying_options, conditions, exclude_keywords,
+			max_total_price, target_deal_price, deal_discount_pct, ending_soon_minutes,
+			min_seller_feedback_pct, max_photos, gotcha_prompt, result_limit, paused,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name,
+			query = excluded.query,
+			category_ids = excluded.category_ids,
+			buying_options = excluded.buying_options,
+			conditions = excluded.conditions,
+			exclude_keywords = excluded.exclude_keywords,
+			max_total_price = excluded.max_total_price,
+			target_deal_price = excluded.target_deal_price,
+			deal_discount_pct = excluded.deal_discount_pct,
+			ending_soon_minutes = excluded.ending_soon_minutes,
+			min_seller_feedback_pct = excluded.min_seller_feedback_pct,
+			max_photos = excluded.max_photos,
+			gotcha_prompt = excluded.gotcha_prompt,
+			result_limit = excluded.result_limit,
+			paused = excluded.paused,
+			updated_at = excluded.updated_at
+	`,
+		w.ID, w.Name, w.Query, string(catJSON), string(buyJSON), string(condJSON), string(exclJSON),
+		w.MaxTotalPrice, w.TargetDealPrice, w.DealDiscountPct, w.EndingSoonMinutes,
+		w.MinSellerFeedbackPct, w.MaxPhotos, w.GotchaPrompt, w.Limit, pausedInt,
+		now, now,
+	)
+	return err
+}
+
+func (s *Store) SetWatchPaused(ctx context.Context, id string, paused bool) error {
+	p := 0
+	if paused {
+		p = 1
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE watches SET paused = ?, updated_at = ? WHERE id = ?`, p, time.Now().UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func (s *Store) DeleteWatch(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM watches WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) ListWatches(ctx context.Context, includePaused bool) ([]config.WatchProfile, error) {
+	q := `SELECT id, name, query, category_ids, buying_options, conditions, exclude_keywords,
+	             max_total_price, target_deal_price, deal_discount_pct, ending_soon_minutes,
+	             min_seller_feedback_pct, max_photos, gotcha_prompt, result_limit, paused
+	      FROM watches`
+	if !includePaused {
+		q += ` WHERE paused = 0`
+	}
+	q += ` ORDER BY created_at ASC, id ASC`
+
+	rows, err := s.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []config.WatchProfile
+	for rows.Next() {
+		var w config.WatchProfile
+		var catJSON, buyJSON, condJSON, exclJSON string
+		var pausedInt int
+		if err := rows.Scan(
+			&w.ID, &w.Name, &w.Query, &catJSON, &buyJSON, &condJSON, &exclJSON,
+			&w.MaxTotalPrice, &w.TargetDealPrice, &w.DealDiscountPct, &w.EndingSoonMinutes,
+			&w.MinSellerFeedbackPct, &w.MaxPhotos, &w.GotchaPrompt, &w.Limit, &pausedInt,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(catJSON), &w.CategoryIDs)
+		_ = json.Unmarshal([]byte(buyJSON), &w.BuyingOptions)
+		_ = json.Unmarshal([]byte(condJSON), &w.Conditions)
+		_ = json.Unmarshal([]byte(exclJSON), &w.ExcludeKeywords)
+		w.Paused = pausedInt != 0
+		out = append(out, w)
+	}
+	return out, rows.Err()
 }
 
 // GetTrendStats computes rolling sold price statistics for a watch profile over the last windowDays.

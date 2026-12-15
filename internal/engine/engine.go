@@ -56,10 +56,28 @@ type ScanStats struct {
 	CompsRecorded    int
 }
 
-// ScanOnce runs one full cycle: search all watches, validate & alert deals, reconcile ended items.
+func (e *Engine) activeWatches(ctx context.Context) []config.WatchProfile {
+	if dbWatches, err := e.store.ListWatches(ctx, false); err == nil && len(dbWatches) > 0 {
+		return dbWatches
+	}
+	// If DB has watches but all are paused, return empty instead of falling back to YAML.
+	if allWatches, err := e.store.ListWatches(ctx, true); err == nil && len(allWatches) > 0 {
+		return nil
+	}
+	return e.cfg.Watches
+}
+
+func (e *Engine) allWatches(ctx context.Context) []config.WatchProfile {
+	if allWatches, err := e.store.ListWatches(ctx, true); err == nil && len(allWatches) > 0 {
+		return allWatches
+	}
+	return e.cfg.Watches
+}
+
+// ScanOnce runs one full cycle: search all active watches, validate & alert deals, reconcile ended items.
 func (e *Engine) ScanOnce(ctx context.Context) (*ScanStats, error) {
 	stats := &ScanStats{}
-	for _, w := range e.cfg.Watches {
+	for _, w := range e.activeWatches(ctx) {
 		if ctx.Err() != nil {
 			return stats, ctx.Err()
 		}
@@ -259,7 +277,7 @@ func (e *Engine) ValidateItem(ctx context.Context, itemID string) (*ai.Validatio
 	}
 	var watch config.WatchProfile
 	found := false
-	for _, w := range e.cfg.Watches {
+	for _, w := range e.allWatches(ctx) {
 		if w.ID == listing.WatchID {
 			watch = w
 			found = true

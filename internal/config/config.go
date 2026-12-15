@@ -61,21 +61,22 @@ type PollConfig struct {
 
 // WatchProfile defines a saved search and deal/gotcha rules.
 type WatchProfile struct {
-	ID                   string   `yaml:"id"`
-	Name                 string   `yaml:"name"`
-	Query                string   `yaml:"query"`
-	CategoryIDs          []string `yaml:"category_ids"`
-	BuyingOptions        []string `yaml:"buying_options"` // FIXED_PRICE, BEST_OFFER, AUCTION
-	Conditions           []string `yaml:"conditions"`     // NEW, USED, OPEN_BOX, etc.
-	ExcludeKeywords      []string `yaml:"exclude_keywords"`
-	MaxTotalPrice        float64  `yaml:"max_total_price"`
-	TargetDealPrice      float64  `yaml:"target_deal_price"`       // Manual baseline until enough sold comps exist
-	DealDiscountPct      float64  `yaml:"deal_discount_pct"`       // e.g. 15 means alert if >= 15% below median sold price
-	EndingSoonMinutes    int      `yaml:"ending_soon_minutes"`     // Alert on auctions ending within N minutes below max/target
-	MinSellerFeedbackPct float64  `yaml:"min_seller_feedback_pct"` // e.g. 98.0
-	MaxPhotos            int      `yaml:"max_photos"`              // Override AI.MaxPhotos if > 0
-	GotchaPrompt         string   `yaml:"gotcha_prompt"`
-	Limit                int      `yaml:"limit"` // Results per search query (max 200)
+	ID                   string   `yaml:"id" json:"id"`
+	Name                 string   `yaml:"name" json:"name"`
+	Query                string   `yaml:"query" json:"query"`
+	CategoryIDs          []string `yaml:"category_ids" json:"category_ids"`
+	BuyingOptions        []string `yaml:"buying_options" json:"buying_options"` // FIXED_PRICE, BEST_OFFER, AUCTION
+	Conditions           []string `yaml:"conditions" json:"conditions"`         // NEW, USED, OPEN_BOX, etc.
+	ExcludeKeywords      []string `yaml:"exclude_keywords" json:"exclude_keywords"`
+	MaxTotalPrice        float64  `yaml:"max_total_price" json:"max_total_price"`
+	TargetDealPrice      float64  `yaml:"target_deal_price" json:"target_deal_price"`             // Manual baseline until enough sold comps exist
+	DealDiscountPct      float64  `yaml:"deal_discount_pct" json:"deal_discount_pct"`             // e.g. 15 means alert if >= 15% below median sold price
+	EndingSoonMinutes    int      `yaml:"ending_soon_minutes" json:"ending_soon_minutes"`         // Alert on auctions ending within N minutes below max/target
+	MinSellerFeedbackPct float64  `yaml:"min_seller_feedback_pct" json:"min_seller_feedback_pct"` // e.g. 98.0
+	MaxPhotos            int      `yaml:"max_photos" json:"max_photos"`                           // Override AI.MaxPhotos if > 0
+	GotchaPrompt         string   `yaml:"gotcha_prompt" json:"gotcha_prompt"`
+	Limit                int      `yaml:"limit" json:"limit"` // Results per search query (max 200)
+	Paused               bool     `yaml:"paused,omitempty" json:"paused"`
 }
 
 func (p PollConfig) Interval() time.Duration {

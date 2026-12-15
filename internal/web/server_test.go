@@ -87,4 +87,23 @@ func TestWebAPIAndStaticUI(t *testing.T) {
 	if len(listResp.Listings) != 0 {
 		t.Fatalf("expected 0 listings after dismiss, got %d", len(listResp.Listings))
 	}
+
+	// 5. Watch CRUD: create -> pause -> delete
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/watches", bytes.NewBufferString(`{"name":"Tau Broadside","query":"Warhammer 40k Tau Broadside","target_deal_price":25,"max_total_price":40}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"id":"tau-broadside"`) {
+		t.Fatalf("POST /api/watches: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/watches/toggle", bytes.NewBufferString(`{"id":"tau-broadside","paused":true}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"paused":true`) {
+		t.Fatalf("POST /api/watches/toggle: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/watches?id=tau-broadside", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/watches: status=%d body=%s", rec.Code, rec.Body.String())
+	}
 }

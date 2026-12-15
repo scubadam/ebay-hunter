@@ -86,6 +86,11 @@ func main() {
 	}
 	defer st.Close()
 
+	if err := st.SeedWatchesIfEmpty(context.Background(), cfg.Watches); err != nil {
+		logger.Error("failed to seed watches", "err", err)
+		os.Exit(1)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

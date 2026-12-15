@@ -59,6 +59,10 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
+	mux.HandleFunc("GET /api/watches", s.handleListWatches)
+	mux.HandleFunc("POST /api/watches", s.handleUpsertWatch)
+	mux.HandleFunc("POST /api/watches/toggle", s.handleToggleWatch)
+	mux.HandleFunc("DELETE /api/watches", s.handleDeleteWatch)
 	mux.HandleFunc("GET /api/listings", s.handleListings)
 	mux.HandleFunc("GET /api/comps", s.handleComps)
 	mux.HandleFunc("POST /api/comps/import", s.handleImportComps)
@@ -76,12 +80,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scanning": s.scanning.Load()})
 }
 
+func (s *Server) allWatches(ctx context.Context) []config.WatchProfile {
+	if dbWatches, err := s.store.ListWatches(ctx, true); err == nil && len(dbWatches) > 0 {
+		return dbWatches
+	}
+	return s.cfg.Watches
+}
+
 type watchOverview struct {
 	ID              string            `json:"id"`
 	Name            string            `json:"name"`
 	Query           string            `json:"query"`
 	TargetDealPrice float64           `json:"target_deal_price"`
 	MaxTotalPrice   float64           `json:"max_total_price"`
+	Paused          bool              `json:"paused"`
 	ActiveCount     int               `json:"active_count"`
 	CleanCount      int               `json:"clean_count"`
 	Trend           *store.TrendStats `json:"trend"`
@@ -89,8 +101,9 @@ type watchOverview struct {
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	out := make([]watchOverview, 0, len(s.cfg.Watches))
-	for _, wp := range s.cfg.Watches {
+	watches := s.allWatches(ctx)
+	out := make([]watchOverview, 0, len(watches))
+	for _, wp := range watches {
 		active, _ := s.store.CountActiveListings(ctx, wp.ID)
 		clean, _ := s.store.CountCleanListings(ctx, wp.ID)
 		trend, _ := s.store.GetTrendStats(ctx, wp.ID, s.cfg.Poll.TrendWindowDays)
@@ -100,6 +113,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			Query:           wp.Query,
 			TargetDealPrice: wp.TargetDealPrice,
 			MaxTotalPrice:   wp.MaxTotalPrice,
+			Paused:          wp.Paused,
 			ActiveCount:     active,
 			CleanCount:      clean,
 			Trend:           trend,
@@ -110,6 +124,79 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"scanning":    s.scanning.Load(),
 		"watches":     out,
 	})
+}
+
+func (s *Server) handleListWatches(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"watches": s.allWatches(r.Context())})
+}
+
+func (s *Server) handleUpsertWatch(w http.ResponseWriter, r *http.Request) {
+	var wp config.WatchProfile
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&wp); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid watch JSON"})
+		return
+	}
+	wp.ID = slugify(wp.ID)
+	if wp.ID == "" {
+		wp.ID = slugify(wp.Name)
+	}
+	if wp.ID == "" || strings.TrimSpace(wp.Query) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name/id and query are required"})
+		return
+	}
+	if len(wp.BuyingOptions) == 0 {
+		wp.BuyingOptions = []string{"FIXED_PRICE", "BEST_OFFER", "AUCTION"}
+	}
+	if err := s.store.UpsertWatch(r.Context(), wp); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"watch": wp})
+}
+
+func (s *Server) handleToggleWatch(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID     string `json:"id"`
+		Paused bool   `json:"paused"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.ID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id is required"})
+		return
+	}
+	if err := s.store.SetWatchPaused(r.Context(), body.ID, body.Paused); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": body.ID, "paused": body.Paused})
+}
+
+func (s *Server) handleDeleteWatch(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id query param is required"})
+		return
+	}
+	if err := s.store.DeleteWatch(r.Context(), id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
+}
+
+func slugify(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	lastDash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			lastDash = false
+		} else if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
 }
 
 type listingDTO struct {
@@ -153,9 +240,10 @@ func (s *Server) handleListings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	watchMap := make(map[string]config.WatchProfile, len(s.cfg.Watches))
-	trendMap := make(map[string]*store.TrendStats, len(s.cfg.Watches))
-	for _, wp := range s.cfg.Watches {
+	watches := s.allWatches(ctx)
+	watchMap := make(map[string]config.WatchProfile, len(watches))
+	trendMap := make(map[string]*store.TrendStats, len(watches))
+	for _, wp := range watches {
 		watchMap[wp.ID] = wp
 		if tr, err := s.store.GetTrendStats(ctx, wp.ID, s.cfg.Poll.TrendWindowDays); err == nil {
 			trendMap[wp.ID] = tr

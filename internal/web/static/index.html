@@ -116,6 +116,28 @@
     .btn-gixen { background: #1e3a5f; color: #e0f2fe; }
     .btn-ai { background: #312e81; color: #e0e7ff; }
     .btn-dismiss { flex: 0 0 auto; background: var(--card); color: var(--muted); padding: 9px 12px; }
+    .btn-danger { background: rgba(239,68,68,0.18); color: #fca5a5; }
+    .modal-bg {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.72); z-index: 60;
+      display: none; align-items: flex-end; justify-content: center;
+    }
+    .modal-bg.open { display: flex; }
+    .modal {
+      width: 100%; max-width: 600px; max-height: 90vh; overflow-y: auto;
+      background: var(--surface); border-top: 1px solid var(--border);
+      border-radius: 18px 18px 0 0; padding: 16px;
+    }
+    .modal h3 { margin: 0 0 12px; font-size: 16px; display: flex; justify-content: space-between; align-items: center; }
+    .field { margin-bottom: 10px; }
+    .field label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; font-weight: 600; }
+    .field input, .field textarea {
+      width: 100%; background: var(--card); border: 1px solid var(--border);
+      color: var(--text); border-radius: 10px; padding: 9px 10px; font-size: 14px; font-family: inherit;
+    }
+    .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .checks { display: flex; gap: 12px; flex-wrap: wrap; font-size: 13px; padding: 4px 0; }
+    .checks label { display: flex; align-items: center; gap: 5px; text-transform: none; color: var(--text); font-size: 13px; }
+    .paused-card { opacity: 0.62; }
     .comp-row {
       display: flex; justify-content: space-between; align-items: center; gap: 10px;
       background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
@@ -146,6 +168,7 @@
       <div class="seg">
         <button id="tabDeals" class="active" onclick="setMode('deals')">Deals</button>
         <button id="tabComps" onclick="setMode('comps')">Sold History</button>
+        <button id="tabWatches" onclick="setMode('watches')">Watches</button>
       </div>
       <div class="filters" id="verdictFilters">
         <button class="pill active" data-v="clean" onclick="setVerdict('clean')">✅ Clean</button>
@@ -156,6 +179,36 @@
     </div>
 
     <div id="content"><div class="empty">Loading deals…</div></div>
+  </div>
+
+  <div class="modal-bg" id="watchModal" onclick="if(event.target===this)closeWatchModal()">
+    <div class="modal">
+      <h3><span id="modalTitle">New Watch</span><button class="btn-dismiss" style="border:none;border-radius:8px;cursor:pointer;" onclick="closeWatchModal()">✕</button></h3>
+      <input type="hidden" id="wId" />
+      <div class="field"><label>Display Name</label><input id="wName" placeholder="e.g. Warhammer 40k Broadside Battlesuit" /></div>
+      <div class="field"><label>eBay Search Query</label><input id="wQuery" placeholder="e.g. Warhammer 40k Tau Broadside" /></div>
+      <div class="field-row">
+        <div class="field"><label>Target Deal (£ delivered)</label><input id="wTarget" type="number" step="0.5" placeholder="25.00" /></div>
+        <div class="field"><label>Max Cap (£ delivered)</label><input id="wMax" type="number" step="0.5" placeholder="40.00" /></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>Deal Discount % vs Median</label><input id="wDisc" type="number" value="15" /></div>
+        <div class="field"><label>Min Seller Feedback %</label><input id="wFb" type="number" step="0.1" value="98.0" /></div>
+      </div>
+      <div class="field">
+        <label>Buying Options</label>
+        <div class="checks">
+          <label><input type="checkbox" id="optBIN" checked /> Buy It Now</label>
+          <label><input type="checkbox" id="optBO" checked /> Best Offer</label>
+          <label><input type="checkbox" id="optAUC" checked /> Auction</label>
+        </div>
+      </div>
+      <div class="field"><label>Exclude Keywords (comma separated)</label><input id="wExcl" placeholder="3d print, proxy, recast, bits, empty box" /></div>
+      <div class="field"><label>AI Gotcha Checklist (photos & description)</label><textarea id="wGotcha" rows="4" placeholder="What should Gemini check in the photos and description?"></textarea></div>
+      <div class="actions" style="margin-top:12px;">
+        <button class="btn btn-ebay" onclick="saveWatch()">Save Watch</button>
+      </div>
+    </div>
   </div>
 
   <div class="toast" id="toast"></div>
@@ -210,8 +263,9 @@
       const totalClean = watches.reduce((a, w) => a + (w.clean_count || 0), 0);
       let html = `<button class="chip ${selectedWatch==='all'?'active':''}" onclick="selectWatch('all')">All <span class="badge">${totalClean}</span></button>`;
       for (const w of watches) {
-        const shortName = w.name.replace(/Warhammer 40k |AMD Ryzen 9 |Desktop RAM.*/g, '').slice(0, 26);
-        html += `<button class="chip ${selectedWatch===w.id?'active':''}" onclick="selectWatch('${esc(w.id)}')">${esc(shortName)} <span class="badge">${w.clean_count}</span></button>`;
+        const shortName = w.name.replace(/Warhammer 40k |AMD Ryzen 9 |Desktop RAM.*/g, '').slice(0, 24);
+        const pauseIcon = w.paused ? '⏸ ' : '';
+        html += `<button class="chip ${selectedWatch===w.id?'active':''}" onclick="selectWatch('${esc(w.id)}')">${pauseIcon}${esc(shortName)} <span class="badge">${w.clean_count}</span></button>`;
       }
       document.getElementById('watchChips').innerHTML = html;
     }
@@ -240,6 +294,37 @@
     async function loadContent() {
       const el = document.getElementById('content');
       el.innerHTML = '<div class="empty">Loading…</div>';
+      if (mode === 'watches') {
+        const res = await fetch('/api/watches');
+        const data = await res.json();
+        const list = data.watches || [];
+        window._fullWatches = list;
+        let html = `<div style="margin-bottom:12px;"><button class="btn btn-ebay" style="width:100%;" onclick="openWatchModal(null)">+ New Watch</button></div>`;
+        if (!list.length) {
+          html += '<div class="empty">No watches configured yet.</div>';
+        } else {
+          html += list.map(w => `
+            <div class="card ${w.paused ? 'paused-card' : ''}">
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                <div>
+                  <div class="title" style="margin-bottom:2px;">${w.paused ? '⏸ ' : ''}${esc(w.name)}</div>
+                  <div style="font-size:12px;color:var(--accent);margin-bottom:4px;">Query: "${esc(w.query)}"</div>
+                  <div style="font-size:12px;color:var(--muted);">Target £${Number(w.target_deal_price||0).toFixed(2)} · Max £${Number(w.max_total_price||0).toFixed(2)} · ${(w.buying_options||[]).join(', ')}</div>
+                </div>
+                <span class="tag ${w.paused ? 'caution' : 'clean'}">${w.paused ? 'Paused' : 'Active'}</span>
+              </div>
+              ${w.gotcha_prompt ? `<div class="ai-box" style="max-height:72px;overflow:hidden;">${esc(w.gotcha_prompt)}</div>` : ''}
+              <div class="actions">
+                <button class="btn btn-gixen" onclick="openWatchModal('${esc(w.id)}')">✏️ Edit</button>
+                <button class="btn btn-ai" onclick="toggleWatch('${esc(w.id)}', ${!w.paused})">${w.paused ? '▶ Resume' : '⏸ Pause'}</button>
+                <button class="btn btn-danger" style="flex:0 0 auto;padding:9px 12px;" onclick="deleteWatch('${esc(w.id)}', '${esc(w.name)}')">🗑</button>
+              </div>
+            </div>`).join('');
+        }
+        el.innerHTML = html;
+        return;
+      }
+
       if (mode === 'comps') {
         const res = await fetch(`/api/comps?watch=${encodeURIComponent(selectedWatch)}`);
         const data = await res.json();
@@ -326,8 +411,89 @@
       mode = m;
       document.getElementById('tabDeals').classList.toggle('active', m === 'deals');
       document.getElementById('tabComps').classList.toggle('active', m === 'comps');
+      document.getElementById('tabWatches').classList.toggle('active', m === 'watches');
       document.getElementById('verdictFilters').style.display = m === 'deals' ? 'flex' : 'none';
       loadContent();
+    }
+
+    function openWatchModal(id) {
+      const w = id ? (window._fullWatches || []).find(x => x.id === id) : null;
+      document.getElementById('modalTitle').textContent = w ? 'Edit Watch' : 'New Watch';
+      document.getElementById('wId').value = w ? w.id : '';
+      document.getElementById('wName').value = w ? w.name : '';
+      document.getElementById('wQuery').value = w ? w.query : '';
+      document.getElementById('wTarget').value = w ? (w.target_deal_price || '') : '';
+      document.getElementById('wMax').value = w ? (w.max_total_price || '') : '';
+      document.getElementById('wDisc').value = w ? (w.deal_discount_pct || 15) : 15;
+      document.getElementById('wFb').value = w ? (w.min_seller_feedback_pct || 98) : 98;
+      const opts = w && w.buying_options && w.buying_options.length ? w.buying_options : ['FIXED_PRICE','BEST_OFFER','AUCTION'];
+      document.getElementById('optBIN').checked = opts.includes('FIXED_PRICE');
+      document.getElementById('optBO').checked = opts.includes('BEST_OFFER');
+      document.getElementById('optAUC').checked = opts.includes('AUCTION');
+      document.getElementById('wExcl').value = w ? (w.exclude_keywords || []).join(', ') : '';
+      document.getElementById('wGotcha').value = w ? (w.gotcha_prompt || '') : '';
+      document.getElementById('watchModal').classList.add('open');
+    }
+
+    function closeWatchModal() {
+      document.getElementById('watchModal').classList.remove('open');
+    }
+
+    async function saveWatch() {
+      const opts = [];
+      if (document.getElementById('optBIN').checked) opts.push('FIXED_PRICE');
+      if (document.getElementById('optBO').checked) opts.push('BEST_OFFER');
+      if (document.getElementById('optAUC').checked) opts.push('AUCTION');
+      const excl = document.getElementById('wExcl').value.split(',').map(s => s.trim()).filter(Boolean);
+      const existing = (window._fullWatches || []).find(x => x.id === document.getElementById('wId').value);
+      const payload = {
+        id: document.getElementById('wId').value,
+        name: document.getElementById('wName').value.trim(),
+        query: document.getElementById('wQuery').value.trim(),
+        target_deal_price: parseFloat(document.getElementById('wTarget').value) || 0,
+        max_total_price: parseFloat(document.getElementById('wMax').value) || 0,
+        deal_discount_pct: parseFloat(document.getElementById('wDisc').value) || 15,
+        min_seller_feedback_pct: parseFloat(document.getElementById('wFb').value) || 98,
+        buying_options: opts,
+        exclude_keywords: excl,
+        gotcha_prompt: document.getElementById('wGotcha').value.trim(),
+        paused: existing ? !!existing.paused : false
+      };
+      if (!payload.name || !payload.query) {
+        showToast('Name and search query are required');
+        return;
+      }
+      const res = await fetch('/api/watches', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok) { showToast('Save failed: ' + (data.error || 'error')); return; }
+      closeWatchModal();
+      showToast('Watch saved!');
+      await loadOverview();
+      await loadContent();
+    }
+
+    async function toggleWatch(id, paused) {
+      await fetch('/api/watches/toggle', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({id, paused})
+      });
+      showToast(paused ? 'Watch paused' : 'Watch resumed');
+      await loadOverview();
+      await loadContent();
+    }
+
+    async function deleteWatch(id, name) {
+      if (!confirm(`Delete watch "${name}"?`)) return;
+      await fetch('/api/watches?id=' + encodeURIComponent(id), {method: 'DELETE'});
+      if (selectedWatch === id) selectedWatch = 'all';
+      showToast('Watch deleted');
+      await loadOverview();
+      await loadContent();
     }
 
     function setVerdict(v) {
