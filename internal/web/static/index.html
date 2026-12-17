@@ -399,7 +399,7 @@
                 <button class="btn btn-dismiss" title="Scan this watch now" onclick="scanSingleWatch('${esc(w.id)}')">🔄</button>
                 <button class="btn btn-dismiss" title="${w.alerts_enabled === false ? 'Unmute alerts' : 'Mute alerts'}" onclick="toggleWatchAlerts('${esc(w.id)}', ${w.alerts_enabled === false})">${w.alerts_enabled === false ? '🔕' : '🔔'}</button>
                 <button class="btn btn-dismiss" title="${w.paused ? 'Resume' : 'Pause'}" onclick="toggleWatch('${esc(w.id)}', ${!w.paused})">${w.paused ? '▶' : '⏸'}</button>
-                <button class="btn btn-danger" style="flex:0 0 auto;padding:9px 10px;" title="Delete" onclick="deleteWatch('${esc(w.id)}', '${esc(w.name)}')">🗑</button>
+                <button class="btn btn-danger" style="flex:0 0 auto;padding:9px 10px;" title="Delete" onclick="deleteWatch('${esc(w.id)}')">🗑</button>
               </div>
             </div>`;
           }).join('');
@@ -781,9 +781,12 @@
       }
     }
 
-    async function deleteWatch(id, name) {
-      if (!confirm(`Delete watch "${name}"?`)) return;
-      await fetch('/api/watches?id=' + encodeURIComponent(id), {method: 'DELETE'});
+    async function deleteWatch(id) {
+      const w = (window._fullWatches || []).find(x => x.id === id);
+      const label = w ? w.name : id;
+      if (!confirm(`Delete watch "${label}"?`)) return;
+      const res = await fetch('/api/watches?id=' + encodeURIComponent(id), {method: 'DELETE'});
+      if (!res.ok) { showToast('Delete failed'); return; }
       if (selectedWatch === id) selectedWatch = 'all';
       showToast('Watch deleted');
       await loadOverview();
