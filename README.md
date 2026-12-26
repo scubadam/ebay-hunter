@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/logo.png" width="260" alt="EBAY HUNTER — Deal Hunter · AI Validator · Price Trends">
+</p>
+
 # ebay-hunter
 
 Official eBay Browse API deal-finding engine in Go with:
